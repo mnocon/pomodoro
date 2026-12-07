@@ -23,6 +23,9 @@ final class PomodoroEngine {
     /// When a task's timer expires we remember the scheduled end so that a
     /// Mac that slept through it still records the true finish time.
     private var pendingFinish: Date?
+    /// Tracks whether the mid-session desk position check has already fired
+    /// for the current session.
+    private var midpointCheckedSessionID: UUID?
 
     private(set) var state: PomodoroState = .idle {
         didSet { stateDidChange() }
@@ -32,6 +35,8 @@ final class PomodoroEngine {
     var onTick: (() -> Void)?
     /// Fired when a new session is created (not on extensions).
     var onSessionStarted: ((Session) -> Void)?
+    /// Fired once halfway through a running task so the desk position can be re-checked.
+    var onMidpointReached: ((Session) -> Void)?
     /// `interactive` is false when sealing during app termination, where no
     /// follow-up dialog can be shown.
     var onSessionSealed: ((Session, _ interactive: Bool) -> Void)?
@@ -45,13 +50,13 @@ final class PomodoroEngine {
 
     // MARK: - Actions
 
-    func startTask() {
+    func startTask(initialPosition: DeskPosition? = nil) {
         switch state {
         case .idle, .breakCompletePrompt:
-            beginTask()
+            beginTask(initialPosition: initialPosition)
         case .taskCompletePrompt:
             sealSession(completed: true)
-            beginTask()
+            beginTask(initialPosition: initialPosition)
         case .runningTask, .onBreak:
             break
         }
@@ -173,12 +178,46 @@ final class PomodoroEngine {
         }
     }
 
+    /// Record or update the desk position for a session (in-flight or already sealed).
+    func setDeskPosition(_ position: DeskPosition, for id: UUID) {
+        if var session = currentSession, session.id == id {
+            session.deskPosition = position
+            currentSession = session
+            store.update(session)
+        } else if var sealed = store.sessions.first(where: { $0.id == id }) {
+            sealed.deskPosition = position
+            store.update(sealed)
+        }
+    }
+
+    /// Expected desk position for the next pomodoro:
+    /// - First pomodoro of the logical day (after `config.dayStartHour`, 6 AM) starts `.sitting`.
+    /// - Every subsequent pomodoro today alternates from the most recent recorded position today.
+    func expectedDeskPosition(now: Date = Date()) -> DeskPosition {
+        let runningID: UUID? = {
+            if case .runningTask = state { return currentSession?.id }
+            return nil
+        }()
+        let todaySessions = store.sessions
+            .filter {
+                $0.id != runningID &&
+                Calendar.current.isDateInLogicalToday($0.start, now: now, dayStartHour: config.dayStartHour)
+            }
+            .sorted { $0.start < $1.start }
+
+        if let lastPosition = todaySessions.compactMap(\.deskPosition).last {
+            return lastPosition.opposite
+        }
+        return .sitting
+    }
+
     /// The task dialog was cancelled (or could not be answered): the session
     /// never really started, so discard it rather than record a stub.
     func abortSession(id: UUID) {
         guard let session = currentSession, session.id == id else { return }
         currentSession = nil
         pendingFinish = nil
+        midpointCheckedSessionID = nil
         store.remove(id: session.id)
         state = .idle
     }
@@ -199,12 +238,14 @@ final class PomodoroEngine {
 
     // MARK: - Internals
 
-    private func beginTask() {
+    private func beginTask(initialPosition: DeskPosition? = nil) {
         let session = Session(id: UUID(), start: Date(), end: nil, completed: false,
                               goal: nil, goalAchieved: nil, endComment: nil,
                               nocodbTaskID: nil,
-                              taskModeAtStart: isTaskModeActive?() ?? false)
+                              taskModeAtStart: isTaskModeActive?() ?? false,
+                              deskPosition: initialPosition)
         currentSession = session
+        midpointCheckedSessionID = nil
         store.append(session)
         state = .runningTask(endDate: Date().addingTimeInterval(config.taskDuration))
         onSessionStarted?(session)
@@ -217,6 +258,7 @@ final class PomodoroEngine {
         store.update(session)
         currentSession = nil
         pendingFinish = nil
+        midpointCheckedSessionID = nil
         onSessionSealed?(session, interactive)
     }
 
@@ -248,6 +290,12 @@ final class PomodoroEngine {
                 pendingFinish = end
                 state = .taskCompletePrompt
             } else {
+                if let session = currentSession,
+                   midpointCheckedSessionID != session.id,
+                   Date().timeIntervalSince(session.start) >= config.taskDuration / 2 {
+                    midpointCheckedSessionID = session.id
+                    onMidpointReached?(session)
+                }
                 onTick?()
             }
         case .onBreak(let end):

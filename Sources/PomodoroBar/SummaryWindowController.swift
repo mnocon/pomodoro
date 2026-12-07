@@ -18,6 +18,7 @@ final class SummaryWindowController: NSObject, NSTableViewDataSource, NSTableVie
 
     var allSessions: (() -> [Session])?
     var currentSessionID: (() -> UUID?)?
+    var dayStartHour: Int = 6
 
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -153,7 +154,9 @@ final class SummaryWindowController: NSObject, NSTableViewDataSource, NSTableVie
 
     private func reload() {
         let sessions = allSessions?() ?? []
-        let grouped = Dictionary(grouping: sessions) { Calendar.current.startOfDay(for: $0.start) }
+        let grouped = Dictionary(grouping: sessions) {
+            Calendar.current.logicalStartOfDay(for: $0.start, dayStartHour: dayStartHour)
+        }
         var newRows: [Row] = []
         for day in grouped.keys.sorted(by: >) {
             let daySessions = grouped[day]!.sorted { $0.start < $1.start }
@@ -190,6 +193,8 @@ final class SummaryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         case "status":
             if isInFlight { return "⏳ In progress" }
             return session.completed ? "✅ Completed" : "✖️ Abandoned"
+        case "position":
+            return session.deskPosition?.label ?? "—"
         case "goal":
             guard let goal = session.goal else { return "—" }
             switch session.goalAchieved {
@@ -206,14 +211,22 @@ final class SummaryWindowController: NSObject, NSTableViewDataSource, NSTableVie
 
     private func headerText(day: Date, sessions: [Session]) -> String {
         let (total, completed) = focusTotal(sessions)
-        return "\(Self.dayFormatter.string(from: day)) — Total: \(Self.durationText(total)) (\(completed) ✅)"
+        let sitCount = sessions.filter { $0.deskPosition == .sitting }.count
+        let standCount = sessions.filter { $0.deskPosition == .standing }.count
+        let posSummary = (sitCount + standCount) > 0 ? " · 🪑 \(sitCount) 🧍 \(standCount)" : ""
+        return "\(Self.dayFormatter.string(from: day)) — Total: \(Self.durationText(total)) (\(completed) ✅\(posSummary))"
     }
 
     private func totalText(sessions: [Session]) -> String {
-        let today = sessions.filter { Calendar.current.isDateInToday($0.start) }
+        let today = sessions.filter {
+            Calendar.current.isDateInLogicalToday($0.start, dayStartHour: dayStartHour)
+        }
         let (total, completed) = focusTotal(today)
         let count = completed == 1 ? "1 pomodoro" : "\(completed) pomodoros"
-        return "Total focus today: \(Self.durationText(total)) (\(count) completed)"
+        let sitCount = today.filter { $0.deskPosition == .sitting }.count
+        let standCount = today.filter { $0.deskPosition == .standing }.count
+        let posSummary = (sitCount + standCount) > 0 ? " · 🪑 \(sitCount) sitting, 🧍 \(standCount) standing" : ""
+        return "Total focus today: \(Self.durationText(total)) (\(count) completed\(posSummary))"
     }
 
     private func focusTotal(_ sessions: [Session]) -> (duration: TimeInterval, completed: Int) {
@@ -241,7 +254,7 @@ final class SummaryWindowController: NSObject, NSTableViewDataSource, NSTableVie
 
     private func createWindow() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 440),
+            contentRect: NSRect(x: 0, y: 0, width: 840, height: 440),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
@@ -261,6 +274,7 @@ final class SummaryWindowController: NSObject, NSTableViewDataSource, NSTableVie
             ("times", "Start – Finish", 120),
             ("duration", "Duration", 70),
             ("status", "Status", 110),
+            ("position", "Position", 95),
             ("goal", "Goal", 180),
             ("comment", "Comment", 200),
         ]

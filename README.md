@@ -7,10 +7,10 @@ A native macOS menu bar pomodoro timer. Swift/AppKit, no dependencies.
 - **Global hotkey** — press **⌃⌥⌘P** anywhere to start a pomodoro (context-aware: it also starts the break from the "pomodoro complete" screen and the next pomodoro from the "break over" screen). No Accessibility permission needed.
 - **Menu bar timer** — live countdown in the system tray: `🍅 24:31` while focusing, `☕️ 04:12` on break.
 - **25 min tasks / 5 min breaks**, both extendable in +5 min increments from the menu or the fullscreen prompts.
-- **Session goals** — when a pomodoro starts you can enter an optional goal; when it ends (completed or stopped early) you record whether the goal was achieved plus a free-text comment.
-- **Task mode** — ties every pomodoro to a task from a NocoDB todo table instead of a free-text goal. See below.
-- **History** — every pomodoro across all days (last 30 days), grouped by day with per-day totals: start/finish time, duration, status (completed/abandoned), goal, and end comment, plus total focus time for today. Open via *History…* in the menu. Persisted to `~/Library/Application Support/PomodoroBar/sessions.json`.
-- **Fullscreen prompts** — when a pomodoro completes ("start break or extend task"), and when the break ends ("start next pomodoro or extend break").
+- **Desk position tracking & sit/stand alternation** — uses a quick single-frame webcam snapshot and deterministic background-border matching to detect whether your desk is in the **🪑 Sitting** or **🧍 Standing** position. The first pomodoro of each day (starting at **06:00 AM**) expects Sitting, and each subsequent pomodoro alternates (Sitting → Standing → Sitting). If you try to start a pomodoro without moving the desk to the suggested position, a fullscreen prompt asks you to move the desk and *Check Again & Start* (or *Stay Sitting / Standing*). Reference photos live in `~/Library/Application Support/PomodoroBar/desk-samples/{sitting,standing}/` and new samples can be saved anytime from the *Desk Position* menu or directly from the prompt.
+- **No start/end popups** — pomodoros start and end without modal goal/comment dialogs, while preserving historical goals and comments in `sessions.json`.
+- **History** — every pomodoro across all days (last 30 days), grouped by logical day (06:00 AM boundary) with per-day totals: start/finish time, duration, status (completed/abandoned), desk position (🪑 Sitting / 🧍 Standing), plus historical goal and end comment. Open via *History…* in the menu. Persisted to `~/Library/Application Support/PomodoroBar/sessions.json`.
+- **Fullscreen prompts** — when a pomodoro completes ("start break, skip break or extend task" — *Skip Break* starts the next pomodoro straight away, for when you already rested mid-pomodoro. If you were away from the keyboard for 5+ min during the pomodoro (or the Mac slept), the prompt says so and *Skip Break* becomes the default for Return and the hotkey), and when the break ends ("start next pomodoro or extend break").
 - **Typing guard** — a prompt ignores the keyboard until you've stopped typing for ~1.5 s, so a Return/Esc already in flight can't dismiss it before you notice it. Buttons stay disabled while locked.
 - **Activity nag** — if you're actively using the computer for ~30 s with no pomodoro running, a fullscreen reminder asks you to start one (snoozable for 5 min).
 - **Start at login** — toggle *Start at Login* in the menu to register the app as a login item (requires running the built `.app` bundle, not `swift run`).
@@ -88,7 +88,7 @@ swift run PomodoroBar -taskSeconds 15 -breakSeconds 10 \
     -activityWindowSeconds 10 -snoozeSeconds 20 -extendSeconds 10
 ```
 
-Available keys: `taskSeconds`, `breakSeconds`, `extendSeconds`, `activityWindowSeconds`, `snoozeSeconds`, `pollSeconds`, `promptGuardSeconds`, `nocodbTimeoutSeconds`, `taskListRefreshSeconds`.
+Available keys: `taskSeconds`, `breakSeconds`, `extendSeconds`, `activityWindowSeconds`, `snoozeSeconds`, `pollSeconds`, `promptGuardSeconds`, `nocodbTimeoutSeconds`, `taskListRefreshSeconds`, `awaySeconds` (idle stretch that counts as a break already taken).
 
 Task mode has its own (non-duration) overrides — the work-hours window, and how
 many tasks the menu lists:

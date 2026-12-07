@@ -14,6 +14,8 @@ struct Session: Codable, Identifiable {
     /// Whether task mode was active when this session began. The end-of-session
     /// comment only reaches NocoDB if the mode still matches at seal time.
     var taskModeAtStart: Bool?
+    /// Desk position (sitting or standing) detected for this pomodoro.
+    var deskPosition: DeskPosition?
 }
 
 /// Persists pomodoro sessions as JSON in ~/Library/Application Support/PomodoroBar/.

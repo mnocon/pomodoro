@@ -24,6 +24,11 @@ struct Config {
     let workDayEndHour: Int
     /// How many tasks the status bar menu lists.
     let menuTaskLimit: Int
+    /// An idle stretch at least this long during a pomodoro counts as a break
+    /// already taken: the completion prompt then suggests skipping the break.
+    let awayThreshold: TimeInterval
+    /// Hour of the day (0–23) when a new logical day begins (default: 6 AM).
+    let dayStartHour: Int
 
     static func load() -> Config {
         let defaults = UserDefaults.standard
@@ -47,7 +52,9 @@ struct Config {
             taskListRefresh: seconds("taskListRefreshSeconds", default: 5 * 60),
             workDayStartHour: integer("workDayStartHour", default: 9),
             workDayEndHour: integer("workDayEndHour", default: 17),
-            menuTaskLimit: integer("menuTaskLimit", default: 7)
+            menuTaskLimit: integer("menuTaskLimit", default: 7),
+            awayThreshold: seconds("awaySeconds", default: 5 * 60),
+            dayStartHour: integer("dayStartHour", default: 6)
         )
     }
 
@@ -59,5 +66,20 @@ struct Config {
             return "\(Int(interval) / 60) min"
         }
         return "\(Int(interval)) s"
+    }
+}
+
+extension Calendar {
+    /// Start of the logical day, where a new day begins at `dayStartHour` (default 6:00 AM)
+    /// rather than midnight. Any timestamp between 00:00 and `dayStartHour` belongs to the
+    /// previous calendar day.
+    func logicalStartOfDay(for date: Date, dayStartHour: Int = 6) -> Date {
+        let shifted = self.date(byAdding: .hour, value: -dayStartHour, to: date) ?? date
+        return self.startOfDay(for: shifted)
+    }
+
+    func isDateInLogicalToday(_ date: Date, now: Date = Date(), dayStartHour: Int = 6) -> Bool {
+        logicalStartOfDay(for: date, dayStartHour: dayStartHour) ==
+            logicalStartOfDay(for: now, dayStartHour: dayStartHour)
     }
 }

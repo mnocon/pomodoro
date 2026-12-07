@@ -3,12 +3,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-swift build -c release
-
 APP=build/PomodoroBar.app
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
-cp .build/release/PomodoroBar "$APP/Contents/MacOS/PomodoroBar"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+if swift build -c release 2>/dev/null; then
+    cp .build/release/PomodoroBar "$APP/Contents/MacOS/PomodoroBar"
+else
+    swiftc -O -module-cache-path /tmp/pomodorobar-module-cache Sources/PomodoroBar/*.swift -o "$APP/Contents/MacOS/PomodoroBar"
+fi
+
+if [ -d desk-samples ]; then
+    cp -R desk-samples "$APP/Contents/Resources/desk-samples"
+fi
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -22,6 +29,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSCameraUsageDescription</key><string>PomodoroBar takes a brief snapshot to detect whether your desk is in the sitting or standing position.</string>
 </dict>
 </plist>
 EOF

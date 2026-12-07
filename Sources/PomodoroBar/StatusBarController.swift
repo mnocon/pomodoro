@@ -12,17 +12,27 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let extendItem = NSMenuItem()
     private let breakItem = NSMenuItem()
     private let loginItem = NSMenuItem()
-    private let taskModeItem = NSMenuItem()
+    private let deskPositionItem = NSMenuItem()
 
-    /// Menu rows for the task list, tracked so they can be swapped out wholesale
-    /// each time the menu opens.
-    private var taskItems: [NSMenuItem] = []
+    private let deskStatusItem = NSMenuItem()
+    private let deskNextTargetItem = NSMenuItem()
+    private let deskSamplesCountItem = NSMenuItem()
+    private let markSittingItem = NSMenuItem()
+    private let markStandingItem = NSMenuItem()
 
     var onShowSummary: (() -> Void)?
+    var onRequestStartPomodoro: (() -> Void)?
 
-    // Task mode. All optional/defaulted so the controller stays usable
-    // (and testable) without a NocoDB connection wired up.
-    var taskModeSetting: () -> TaskModeSetting = { .auto }
+    // Desk position callbacks
+    var lastDetectedPosition: () -> DeskPosition? = { nil }
+    var sampleCounts: () -> (sitting: Int, standing: Int) = { (0, 0) }
+    var onDetectDeskPosition: (() -> Void)?
+    var onCaptureDeskSample: ((DeskPosition) -> Void)?
+    var onOverrideCurrentSessionPosition: ((DeskPosition) -> Void)?
+    var onOpenSamplesFolder: (() -> Void)?
+
+    // Task mode hooks retained so existing code stays intact while hidden from the menu.
+    var taskModeSetting: () -> TaskModeSetting = { .off }
     var isTaskModeActive: () -> Bool = { false }
     var taskList: () -> [NocoDBTask] = { [] }
     var onSelectTaskMode: ((TaskModeSetting) -> Void)?
@@ -81,9 +91,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        taskModeItem.title = "Task Mode"
-        taskModeItem.submenu = buildTaskModeMenu()
-        menu.addItem(taskModeItem)
+        deskPositionItem.title = "Desk Position"
+        deskPositionItem.submenu = buildDeskPositionMenu()
+        menu.addItem(deskPositionItem)
 
         let summaryItem = NSMenuItem(title: "History…",
                                      action: #selector(showSummary), keyEquivalent: "")
@@ -105,71 +115,79 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return menu
     }
 
-    private func buildTaskModeMenu() -> NSMenu {
+    private func buildDeskPositionMenu() -> NSMenu {
         let submenu = NSMenu()
         submenu.autoenablesItems = false
-        for setting in TaskModeSetting.allCases {
-            let item = NSMenuItem(title: setting.title,
-                                  action: #selector(selectTaskMode(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = setting.rawValue
-            submenu.addItem(item)
-        }
+
+        deskStatusItem.isEnabled = false
+        submenu.addItem(deskStatusItem)
+
+        deskNextTargetItem.isEnabled = false
+        submenu.addItem(deskNextTargetItem)
+
+        deskSamplesCountItem.isEnabled = false
+        submenu.addItem(deskSamplesCountItem)
+
+        submenu.addItem(.separator())
+
+        let detectNow = NSMenuItem(title: "Detect Desk Position Now",
+                                   action: #selector(detectDeskPositionNow),
+                                   keyEquivalent: "")
+        detectNow.target = self
+        submenu.addItem(detectNow)
+
+        submenu.addItem(.separator())
+
+        let saveSitting = NSMenuItem(title: "Save Current View as Sitting 🪑",
+                                     action: #selector(saveCurrentAsSitting),
+                                     keyEquivalent: "")
+        saveSitting.target = self
+        submenu.addItem(saveSitting)
+
+        let saveStanding = NSMenuItem(title: "Save Current View as Standing 🧍",
+                                      action: #selector(saveCurrentAsStanding),
+                                      keyEquivalent: "")
+        saveStanding.target = self
+        submenu.addItem(saveStanding)
+
+        submenu.addItem(.separator())
+
+        markSittingItem.title = "Mark Current Pomodoro as Sitting 🪑"
+        markSittingItem.target = self
+        markSittingItem.action = #selector(markCurrentSitting)
+        submenu.addItem(markSittingItem)
+
+        markStandingItem.title = "Mark Current Pomodoro as Standing 🧍"
+        markStandingItem.target = self
+        markStandingItem.action = #selector(markCurrentStanding)
+        submenu.addItem(markStandingItem)
+
+        submenu.addItem(.separator())
+
+        let openFolder = NSMenuItem(title: "Open Reference Photos Folder…",
+                                    action: #selector(openSamplesFolder),
+                                    keyEquivalent: "")
+        openFolder.target = self
+        submenu.addItem(openFolder)
+
         return submenu
-    }
-
-    /// Rebuild the task rows just below the header. They only exist while task
-    /// mode is active, and are drawn from the cache — `menuNeedsUpdate` is
-    /// synchronous, so the network refresh it kicks off lands on a later open.
-    private func rebuildTaskItems(in menu: NSMenu) {
-        for item in taskItems { menu.removeItem(item) }
-        taskItems = []
-        guard isTaskModeActive() else { return }
-
-        onRefreshTasks?()
-        let tasks = Array(taskList().prefix(config.menuTaskLimit))
-        let today = Date()
-
-        var newItems: [NSMenuItem] = []
-        if tasks.isEmpty {
-            let empty = NSMenuItem(title: "No tasks for today", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            newItems.append(empty)
-        } else {
-            for task in tasks {
-                let item = NSMenuItem(title: task.label(today: today),
-                                      action: #selector(startTask(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = task
-                // Starting a task mid-pomodoro would have to seal the current
-                // one; keep it to the states where starting is already allowed.
-                item.isEnabled = canStartTask
-                newItems.append(item)
-            }
-        }
-        newItems.append(.separator())
-
-        for (offset, item) in newItems.enumerated() {
-            menu.insertItem(item, at: 2 + offset) // after header + separator
-        }
-        taskItems = newItems
-    }
-
-    private var canStartTask: Bool {
-        switch engine.state {
-        case .idle, .taskCompletePrompt, .breakCompletePrompt: return true
-        case .runningTask, .onBreak: return false
-        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         headerItem.title = headerText()
-        rebuildTaskItems(in: menu)
 
-        let setting = taskModeSetting()
-        taskModeItem.submenu?.items.forEach {
-            $0.state = ($0.representedObject as? String) == setting.rawValue ? .on : .off
-        }
+        let currentPos = engine.currentSession?.deskPosition ?? lastDetectedPosition()
+        deskStatusItem.title = "Last detected: \(currentPos?.label ?? "Unknown")"
+        deskNextTargetItem.title = "Next pomodoro target: \(engine.expectedDeskPosition().label)"
+        let counts = sampleCounts()
+        deskSamplesCountItem.title = "Reference photos: \(counts.sitting) 🪑, \(counts.standing) 🧍"
+
+        let isRunningTask: Bool = {
+            if case .runningTask = engine.state { return true }
+            return false
+        }()
+        markSittingItem.isEnabled = isRunningTask
+        markStandingItem.isEnabled = isRunningTask
 
         // Refresh on every open: the user can also toggle it in System Settings.
         loginItem.isEnabled = LoginItemManager.isAvailable
@@ -213,7 +231,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Actions
 
-    @objc private func startPomodoro() { engine.startTask() }
+    @objc private func startPomodoro() {
+        if let onRequestStartPomodoro {
+            onRequestStartPomodoro()
+        } else {
+            engine.startTask()
+        }
+    }
+
     @objc private func stopPomodoro() { engine.stop() }
     @objc private func extendCurrent() { engine.extend() }
 
@@ -227,16 +252,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func showSummary() { onShowSummary?() }
 
-    @objc private func selectTaskMode(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let setting = TaskModeSetting(rawValue: raw) else { return }
-        onSelectTaskMode?(setting)
-    }
+    @objc private func detectDeskPositionNow() { onDetectDeskPosition?() }
+    @objc private func saveCurrentAsSitting() { onCaptureDeskSample?(.sitting) }
+    @objc private func saveCurrentAsStanding() { onCaptureDeskSample?(.standing) }
+    @objc private func markCurrentSitting() { onOverrideCurrentSessionPosition?(.sitting) }
+    @objc private func markCurrentStanding() { onOverrideCurrentSessionPosition?(.standing) }
+    @objc private func openSamplesFolder() { onOpenSamplesFolder?() }
 
-    @objc private func startTask(_ sender: NSMenuItem) {
-        guard let task = sender.representedObject as? NocoDBTask else { return }
-        onStartTask?(task)
-    }
     @objc private func toggleLoginItem() { try? LoginItemManager.setEnabled(!LoginItemManager.isEnabled) }
     @objc private func quit() { NSApp.terminate(nil) }
 
@@ -260,15 +282,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func headerText() -> String {
         switch engine.state {
         case .idle:
-            return "Idle — no pomodoro running"
+            return "Idle — next target: \(engine.expectedDeskPosition().label)"
         case .runningTask:
-            return "Focusing — \(Self.format(engine.remaining() ?? 0)) left"
+            let pos = engine.currentSession?.deskPosition.map { " (\($0.label))" } ?? ""
+            return "Focusing\(pos) — \(Self.format(engine.remaining() ?? 0)) left"
         case .taskCompletePrompt:
             return "Pomodoro complete"
         case .onBreak:
-            return "On break — \(Self.format(engine.remaining() ?? 0)) left"
+            return "On break — \(Self.format(engine.remaining() ?? 0)) left (next: \(engine.expectedDeskPosition().label))"
         case .breakCompletePrompt:
-            return "Break finished"
+            return "Break finished — next: \(engine.expectedDeskPosition().label)"
         }
     }
 

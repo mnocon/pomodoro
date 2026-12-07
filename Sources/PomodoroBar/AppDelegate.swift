@@ -10,14 +10,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activity: ActivityMonitor!
     private var summary: SummaryWindowController!
     private var dialogs: SessionDialogController!
-    private var taskMode: TaskModeController!
-    private var taskCache: TaskListCache!
-    private var nocodb: NocoDBClient?
-    /// Why NocoDB is unusable, if it is — shown instead of a task list.
-    private var nocodbError: NocoDBError?
-    /// Set while starting a pomodoro straight from a menu task, which skips
-    /// the picker dialog. Consumed synchronously by `onSessionStarted`.
-    private var presetTask: NocoDBTask?
+    private var deskDetector: DeskPositionDetector!
+
+    private var isCheckingPosition = false
+    private var lastCapturedJPEG: Data?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         config = Config.load()
@@ -26,16 +22,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBar = StatusBarController(engine: engine, config: config)
         prompts = FullscreenPromptController(config: config)
         summary = SummaryWindowController()
+        summary.dayStartHour = config.dayStartHour
         dialogs = SessionDialogController()
         hotkey = HotkeyManager()
         activity = ActivityMonitor(config: config)
-        taskMode = TaskModeController(config: config)
-        taskCache = TaskListCache()
-        loadNocoDB()
+        deskDetector = DeskPositionDetector()
 
         wireComponents()
         activity.start()
-        taskCache.start(interval: config.taskListRefresh)
 
         // Wake from sleep: evaluate the timer immediately so an expired
         // task/break flips to its prompt without waiting for the next tick.
@@ -50,17 +44,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine.appWillTerminate()
     }
 
-    private func loadNocoDB() {
-        let url = SessionStore.supportDirectory()
-            .appendingPathComponent(NocoDBConfig.fileName)
-        switch NocoDBConfig.loadOrCreateTemplate(at: url) {
-        case .success(let config):
-            nocodb = NocoDBClient(config: config, timeout: self.config.nocodbTimeout)
-        case .failure(let error):
-            nocodbError = error
-        }
-    }
-
     private func wireComponents() {
         engine.onStateChanged = { [weak self] state in
             self?.handleStateChange(state)
@@ -68,66 +51,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine.onTick = { [weak self] in
             self?.statusBar.update()
         }
-        engine.isTaskModeActive = { [weak self] in
-            self?.taskMode.isActive ?? false
-        }
         engine.onSessionStarted = { [weak self] session in
             guard let self else { return }
-            // Started by clicking a task in the menu: it is already chosen.
-            if let task = self.presetTask {
-                self.engine.setTask(task, for: session.id)
-                self.summary.reloadIfVisible()
-                return
-            }
-            guard self.taskMode.isActive else {
-                self.dialogs.askGoal { goal in
-                    self.engine.setGoal(goal, for: session.id)
-                    self.summary.reloadIfVisible()
-                }
-                return
-            }
-            self.askForTask(session)
-        }
-        engine.onSessionSealed = { [weak self] session, interactive in
-            guard let self else { return }
+            self.activity.resetAway() // extensions keep accumulating
+            self.statusBar.update()
             self.summary.reloadIfVisible()
-            guard interactive else { return } // quit path: no dialog
-            // Sampled now, not after the dialog: a comment typed at 17:05 on a
-            // pomodoro begun at 16:45 belongs to the mode it started in.
-            let modeUnchanged = (session.taskModeAtStart ?? false) == self.taskMode.isActive
-            self.dialogs.askOutcome(for: session) { achieved, comment in
-                self.store.setOutcome(id: session.id, achieved: achieved, comment: comment)
-                self.summary.reloadIfVisible()
-                self.pushComment(for: session, comment: comment, modeUnchanged: modeUnchanged)
+            // If started without an initial position (e.g. uncalibrated), still
+            // attempt a background check in case samples exist.
+            if session.deskPosition == nil, self.deskDetector.isCalibrated {
+                self.checkAndUpdatePosition(for: session.id, refreshTaskDonePrompt: false)
             }
+        }
+        engine.onMidpointReached = { [weak self] session in
+            self?.checkAndUpdatePosition(for: session.id, refreshTaskDonePrompt: false)
+        }
+        engine.onSessionSealed = { [weak self] _, _ in
+            // Reason/task & outcome popups removed — keep historical data only.
+            self?.summary.reloadIfVisible()
+            self?.statusBar.update()
         }
 
         statusBar.onShowSummary = { [weak self] in
             self?.summary.show()
         }
-
-        statusBar.taskModeSetting = { [weak self] in self?.taskMode.setting ?? .auto }
-        statusBar.isTaskModeActive = { [weak self] in self?.taskMode.isActive ?? false }
-        statusBar.taskList = { [weak self] in self?.taskCache.tasks ?? [] }
-        statusBar.onSelectTaskMode = { [weak self] setting in
-            self?.taskMode.select(setting)
+        statusBar.onRequestStartPomodoro = { [weak self] in
+            self?.requestStartTask()
         }
-        statusBar.onRefreshTasks = { [weak self] in
-            self?.taskCache.refresh()
+        statusBar.lastDetectedPosition = { [weak self] in
+            self?.deskDetector.lastDetectedPosition
         }
-        statusBar.onStartTask = { [weak self] task in
+        statusBar.sampleCounts = { [weak self] in
+            self?.deskDetector.sampleCounts ?? (0, 0)
+        }
+        statusBar.onDetectDeskPosition = { [weak self] in
+            self?.detectDeskPositionManually()
+        }
+        statusBar.onCaptureDeskSample = { [weak self] position in
+            self?.captureDeskSampleManually(as: position)
+        }
+        statusBar.onOverrideCurrentSessionPosition = { [weak self] position in
+            guard let self, let session = self.engine.currentSession else { return }
+            self.engine.setDeskPosition(position, for: session.id)
+            self.statusBar.update()
+            self.summary.reloadIfVisible()
+        }
+        statusBar.onOpenSamplesFolder = { [weak self] in
             guard let self else { return }
-            self.presetTask = task
-            self.engine.startTask() // fires onSessionStarted synchronously
-            self.presetTask = nil
+            NSWorkspace.shared.open(self.deskDetector.samplesDirectoryURL)
         }
-
-        taskCache.client = nocodb
-        taskCache.isEnabled = { [weak self] in self?.taskMode.isActive ?? false }
-        taskCache.onChange = { [weak self] in self?.statusBar.update() }
 
         hotkey.onHotkey = { [weak self] in
-            self?.engine.hotkeyPressed()
+            guard let self else { return }
+            if case .deskPositionCheck = self.prompts.currentKind {
+                self.requestStartTask()
+                return
+            }
+            if self.prompts.isSuggestingSkipBreak {
+                self.requestStartTask()
+                return
+            }
+            switch self.engine.state {
+            case .idle, .breakCompletePrompt:
+                self.requestStartTask()
+            case .taskCompletePrompt:
+                self.engine.startBreak()
+            case .runningTask, .onBreak:
+                break
+            }
         }
 
         summary.allSessions = { [weak self] in
@@ -139,10 +129,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         activity.shouldNag = { [weak self] in
             guard let self else { return false }
-            return self.engine.state == .idle && !self.prompts.isVisible && !self.dialogs.isShowing
+            return self.engine.state == .idle
+                && !self.prompts.isVisible
+                && !self.dialogs.isShowing
+                && !self.isCheckingPosition
+        }
+        activity.shouldTrackAway = { [weak self] in
+            if case .runningTask = self?.engine.state { return true }
+            return false
         }
         activity.onSustainedActivity = { [weak self] in
-            self?.prompts.show(.startNag)
+            guard let self else { return }
+            self.prompts.show(.startNag, nextExpectedPosition: self.engine.expectedDeskPosition())
         }
 
         prompts.onPrimary = { [weak self] kind in
@@ -150,8 +148,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch kind {
             case .taskDone:
                 self.engine.startBreak()
-            case .breakDone, .startNag:
-                self.engine.startTask()
+            case .breakDone, .startNag, .deskPositionCheck:
+                self.requestStartTask()
             }
         }
         prompts.onSecondary = { [weak self] kind in
@@ -162,7 +160,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .startNag:
                 self.activity.snooze()
                 self.prompts.hide()
+            case .deskPositionCheck(let expected, let detected):
+                let actual = detected ?? expected.opposite
+                self.engine.startTask(initialPosition: actual)
             }
+        }
+        prompts.onSkipBreak = { [weak self] in
+            self?.requestStartTask()
+        }
+        prompts.onSaveSampleAndStart = { [weak self] position in
+            guard let self else { return }
+            if let jpeg = self.lastCapturedJPEG {
+                _ = self.deskDetector.saveSample(jpegData: jpeg, as: position)
+            }
+            self.engine.startTask(initialPosition: position)
         }
         prompts.onDismiss = { [weak self] kind in
             guard let self else { return }
@@ -172,110 +183,139 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .startNag:
                 self.activity.snooze()
                 self.prompts.hide()
-            }
-        }
-    }
-
-    // MARK: - Task mode
-
-    /// Fetch today's tasks, then ask which one this pomodoro is for. Any
-    /// failure aborts the pomodoro: in task mode a session without a task is
-    /// not a thing the app records.
-    private func askForTask(_ session: Session) {
-        guard let client = nocodb else {
-            return abort(session, reason: nocodbError?.localizedDescription ?? "NocoDB is unavailable.")
-        }
-        client.fetchTodayTasks { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .failure(let error):
-                    self.abort(session, reason: error.localizedDescription)
-                case .success(let tasks):
-                    self.taskCache.replace(tasks)
-                    self.dialogs.askTask(tasks: tasks) { choice in
-                        switch choice {
-                        case .cancelled:
-                            self.engine.abortSession(id: session.id)
-                        case .existing(let task):
-                            self.engine.setTask(task, for: session.id)
-                            self.summary.reloadIfVisible()
-                        case .new(let title):
-                            self.createTask(titled: title, for: session)
-                        }
-                    }
+            case .deskPositionCheck:
+                if self.engine.state == .taskCompletePrompt || self.engine.state == .breakCompletePrompt {
+                    self.engine.dismissPrompt()
+                } else {
+                    self.activity.snooze()
+                    self.prompts.hide()
                 }
             }
         }
     }
 
-    /// "Other" creates the row immediately, so it exists even if this pomodoro
-    /// is abandoned — and shows up in the rest of today's dropdowns.
-    private func createTask(titled title: String, for session: Session) {
-        guard let client = nocodb else { return }
-        client.createTask(title: title) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .success(let task):
-                    self.engine.setTask(task, for: session.id)
-                    self.summary.reloadIfVisible()
-                    self.taskCache.refresh()
-                case .failure(let error):
-                    self.abort(session, reason: error.localizedDescription)
-                }
+    // MARK: - Desk Position Check & Gate
+
+    /// Checks the camera for the current desk position before starting a pomodoro.
+    /// If the desk hasn't moved to the expected position (alternating after each
+    /// session, starting with Sitting after 6 AM), shows a fullscreen confirmation
+    /// prompt with "Check Again & Start" and "Stay Sitting/Standing".
+    private func requestStartTask() {
+        switch engine.state {
+        case .idle, .breakCompletePrompt, .taskCompletePrompt:
+            break
+        case .runningTask, .onBreak:
+            return
+        }
+        guard !isCheckingPosition else { return }
+        isCheckingPosition = true
+
+        if prompts.isVisible {
+            prompts.setBusy("📷 Checking desk position…")
+        }
+
+        let expected = engine.expectedDeskPosition()
+        deskDetector.detect { [weak self] result in
+            guard let self else { return }
+            self.isCheckingPosition = false
+            self.prompts.setBusy(nil)
+            self.lastCapturedJPEG = result.jpegData
+
+            // Do not block if uncalibrated or if the camera couldn't capture a frame.
+            guard result.isCalibrated, result.jpegData != nil else {
+                self.engine.startTask(initialPosition: nil)
+                return
+            }
+
+            if result.position == expected {
+                self.engine.startTask(initialPosition: expected)
+            } else {
+                self.prompts.show(
+                    .deskPositionCheck(expected: expected, detected: result.position),
+                    canSaveSample: result.jpegData != nil
+                )
             }
         }
     }
 
-    private func abort(_ session: Session, reason: String) {
-        engine.abortSession(id: session.id) // stop the clock first
-        summary.reloadIfVisible()
-        dialogs.showError(
-            title: "Pomodoro cancelled — no task list",
-            message: "Task mode needs NocoDB to name a task.\n\n\(reason)\n\n"
-                + "Set Task Mode to Off in the menu to run pomodoros without a task.")
-    }
-
-    /// Prepend this pomodoro to its task's `Komentarz`. Only completed sessions
-    /// are logged, and only while the mode has not flipped underneath them.
-    private func pushComment(for session: Session, comment: String?, modeUnchanged: Bool) {
-        guard session.completed, modeUnchanged,
-              let taskID = session.nocodbTaskID, let client = nocodb else { return }
-
-        let line = Self.commentLine(start: session.start, comment: comment)
-        client.prependComment(taskID: taskID, line: line) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .success:
-                    self.taskCache.refresh()
-                case .failure(let error):
-                    // No retry and no queue by design — the alert carries the
-                    // text so it can be pasted into NocoDB by hand.
-                    self.dialogs.showError(
-                        title: "Couldn't write to NocoDB",
-                        message: "Task: \(session.goal ?? "#\(taskID)")\n\n\(line)\n\n"
-                            + error.localizedDescription)
-                }
+    private func checkAndUpdatePosition(for sessionID: UUID, refreshTaskDonePrompt: Bool) {
+        deskDetector.detect { [weak self] result in
+            guard let self, let detected = result.position else { return }
+            self.engine.setDeskPosition(detected, for: sessionID)
+            self.statusBar.update()
+            self.summary.reloadIfVisible()
+            if refreshTaskDonePrompt, self.prompts.currentKind == .taskDone {
+                let away = self.activity.longestAwaySoFar()
+                self.prompts.show(
+                    .taskDone,
+                    awayDuration: away >= self.config.awayThreshold ? away : nil,
+                    completedPosition: detected,
+                    nextExpectedPosition: self.engine.expectedDeskPosition()
+                )
             }
         }
     }
 
-    /// `2026-09-13 14:30 — comment`, stamped with the session's start time. A
-    /// blank comment still logs the line: it records attention spent.
-    static func commentLine(start: Date, comment: String?) -> String {
-        let stamp = commentFormatter.string(from: start)
-        guard let comment, !comment.isEmpty else { return "\(stamp) —" }
-        return "\(stamp) — \(comment)"
+    private func detectDeskPositionManually() {
+        deskDetector.detect { [weak self] result in
+            guard let self else { return }
+            if let pos = result.position, let session = self.engine.currentSession {
+                self.engine.setDeskPosition(pos, for: session.id)
+            }
+            self.statusBar.update()
+            self.summary.reloadIfVisible()
+
+            let distanceDetail = [
+                result.sittingDistance.map { String(format: "Sitting distance: %.3f", $0) },
+                result.standingDistance.map { String(format: "Standing distance: %.3f", $0) }
+            ].compactMap { $0 }.joined(separator: "\n")
+
+            if let error = result.errorMessage {
+                self.dialogs.showError(title: "Camera Check Failed", message: error)
+            } else if !result.isCalibrated {
+                self.dialogs.showError(
+                    title: "Desk Position Not Calibrated",
+                    message: "Save at least one Sitting and one Standing sample from the Desk Position menu."
+                )
+            } else if let pos = result.position {
+                self.dialogs.showError(
+                    title: "Detected: \(pos.label)",
+                    message: "Next pomodoro target: \(self.engine.expectedDeskPosition().label)\n\n\(distanceDetail)"
+                )
+            } else {
+                self.dialogs.showError(
+                    title: "Desk Position Uncertain",
+                    message: "Current lighting or angle didn't closely match existing samples.\n"
+                        + "Use 'Save Current View as Sitting/Standing' in the Desk Position menu to add a sample.\n\n\(distanceDetail)"
+                )
+            }
+        }
     }
 
-    private static let commentFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter
-    }()
+    private func captureDeskSampleManually(as position: DeskPosition) {
+        deskDetector.captureAndSaveSample(as: position) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let url):
+                if let session = self.engine.currentSession {
+                    self.engine.setDeskPosition(position, for: session.id)
+                }
+                self.statusBar.update()
+                self.summary.reloadIfVisible()
+                self.dialogs.showError(
+                    title: "Saved \(position.label) Sample",
+                    message: "Saved reference photo:\n\(url.lastPathComponent)"
+                )
+            case .failure(let error):
+                self.dialogs.showError(
+                    title: "Could Not Save Sample",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    // MARK: - State transitions
 
     private func handleStateChange(_ state: PomodoroState) {
         statusBar.update()
@@ -283,16 +323,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         switch state {
         case .taskCompletePrompt:
-            prompts.show(.taskDone)
+            let away = activity.longestAwaySoFar()
+            let completedPos = engine.currentSession?.deskPosition
+            prompts.show(
+                .taskDone,
+                awayDuration: away >= config.awayThreshold ? away : nil,
+                completedPosition: completedPos,
+                nextExpectedPosition: engine.expectedDeskPosition()
+            )
+            // Also re-check position at completion in case the user moved the
+            // desk during the second half of the pomodoro.
+            if let sessionID = engine.currentSession?.id, deskDetector.isCalibrated {
+                checkAndUpdatePosition(for: sessionID, refreshTaskDonePrompt: true)
+            }
         case .breakCompletePrompt:
-            prompts.show(.breakDone)
+            prompts.show(.breakDone, nextExpectedPosition: engine.expectedDeskPosition())
         case .runningTask, .onBreak:
             prompts.hide()
             activity.reset()
         case .idle:
-            // Leave a startNag prompt alone (it is shown while idle);
+            // Leave a startNag or deskPositionCheck prompt alone while idle;
             // completion prompts are closed by their own transitions.
-            if prompts.currentKind != .startNag {
+            if prompts.currentKind != .startNag,
+               case .deskPositionCheck = prompts.currentKind {
+                // keep deskPositionCheck open
+            } else if prompts.currentKind != .startNag {
                 prompts.hide()
             }
         }
