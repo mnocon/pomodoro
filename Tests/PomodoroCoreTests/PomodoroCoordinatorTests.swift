@@ -1005,8 +1005,8 @@ struct PomodoroCoordinatorTests {
         #expect(coordinator.pauseState?.isDaytimePause == true)
         #expect(coordinator.menuBarState.title == "🍅 ⏸ Today")
 
-        // Still paused at 05:59 next morning; activity suppressed.
-        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 5, minute: 59)
+        // Still paused during daytime (21:00); idle start-nag activity is suppressed.
+        clock.now = makeDate(year: 2026, month: 5, day: 10, hour: 21, minute: 0)
         coordinator.tick()
         #expect(coordinator.isPaused == true)
         #expect(coordinator.menuBarState.title == "🍅 ⏸ Today")
@@ -1016,10 +1016,23 @@ struct PomodoroCoordinatorTests {
         }
         #expect(coordinator.hudState == nil)
 
-        // At 06:00 next morning -> pause expires cleanly.
+        // Still paused at 05:59 next morning; daytime start-nag remains suppressed while Bedtime Guard stays active.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 5, minute: 59)
+        coordinator.tick()
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ Today")
+        for _ in 0..<3 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState?.kind != .startNag)
+        #expect(coordinator.hudState?.kind == .bedtime)
+
+        // At 06:00 next morning -> pause expires cleanly and bedtime clears.
         clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 6, minute: 0)
         coordinator.tick()
         #expect(coordinator.isPaused == false)
+        #expect(coordinator.hudState == nil)
         #expect(coordinator.menuBarState.title == "🍅")
 
         // Late-night post-midnight case: pausing for Rest of today at 02:00 pauses until 06:00 the SAME morning.
@@ -1592,5 +1605,389 @@ struct PomodoroCoordinatorTests {
         clock.now = makeDate(day: 11, hour: 6, minute: 0)
         #expect(coordinator.dailyPostureBalance() == DailyPostureBalance(sittingCount: 0, standingCount: 0))
         #expect(coordinator.menuBarState.postureBalanceText == "Today: 0 🪑 · 0 🧍")
+    }
+
+    // MARK: - Ticket #7: Daily Bedtime Wind-Down Guard (22:30 / 22:45)
+
+    @Test("Config provides bedtime defaults (22:30 / 22:45 / 10m snooze) and loads UserDefaults/CLI overrides including zero values")
+    func configBedtimeDefaultsAndUserDefaultsOverrides() throws {
+        let defaults = Config()
+        #expect(defaults.windDownHour == 22)
+        #expect(defaults.windDownMinute == 30)
+        #expect(defaults.bedtimeHour == 22)
+        #expect(defaults.bedtimeMinute == 45)
+        #expect(defaults.bedtimeSnoozeSeconds == 10 * 60)
+        #expect(defaults.dayStartHour == 6)
+
+        let suiteName = "dev.marek.pomodorobar.tests.bedtime.\(UUID().uuidString)"
+        let ud = try #require(UserDefaults(suiteName: suiteName))
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        ud.set(21, forKey: "windDownHour")
+        ud.set(0, forKey: "windDownMinute")
+        ud.set(0, forKey: "bedtimeHour")
+        ud.set(0, forKey: "bedtimeMinute")
+        ud.set(300.0, forKey: "bedtimeSnoozeSeconds")
+        ud.set(5, forKey: "dayStartHour")
+
+        let loaded = Config.load(from: ud)
+        #expect(loaded.windDownHour == 21)
+        #expect(loaded.windDownMinute == 0)
+        #expect(loaded.bedtimeHour == 0)
+        #expect(loaded.bedtimeMinute == 0)
+        #expect(loaded.bedtimeSnoozeSeconds == 300)
+        #expect(loaded.dayStartHour == 5)
+    }
+
+    @Test("At 22:30 wind-down shows Stage 1 warm amber pill with soft sound, stops 25m idle nags, and offers wrap-up timer up to 22:45")
+    func windDownAt2230SuppressesIdleNagAndOffersWrapUpTimer() throws {
+        // Monday May 11, 2026 at 22:29.
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 29))
+        let config = Config(taskDuration: 25 * 60, activityWindow: 15, snoozeDuration: 60, pollInterval: 5)
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        // At 22:29, daytime idle activity can still show a normal startNag.
+        for _ in 0..<3 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState?.kind == .startNag)
+        #expect(effects.contains(.playSound(.windDown)) == false)
+
+        // Crossing 22:30 replaces startNag with gentle Stage 1 warm amber wind-down pill and plays sound once.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 30)
+        coordinator.tick()
+        let windDown = try #require(coordinator.hudState)
+        #expect(windDown.kind == .windDown)
+        #expect(windDown.stage == .stage1)
+        #expect(windDown.tone == .warmAmber)
+        #expect(windDown.showsEdgeGlow == false)
+        #expect(windDown.dismissAction == .promptDismiss)
+        #expect(windDown.actions.contains(where: { $0.action == .startWrapUp }))
+        #expect(effects.filter { $0 == .playSound(.windDown) }.count == 1)
+
+        // Subsequent ticks during wind-down do not re-play the wind-down sound.
+        clock.advance(by: 60)
+        coordinator.tick()
+        #expect(effects.filter { $0 == .playSound(.windDown) }.count == 1)
+
+        // Dismissing wind-down and continuing sustained activity after 22:30 NEVER triggers a 25m startNag.
+        coordinator.handleAction(.promptDismiss)
+        #expect(coordinator.hudState == nil)
+
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 33)
+        for _ in 0..<5 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState?.kind != .startNag)
+
+        // Starting the wrap-up timer at 22:35 runs a 10-minute focus session capped at 22:45.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 35)
+        coordinator.handleAction(.startWrapUp)
+        #expect(coordinator.state == .runningTask(endDate: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 45)))
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.sessions.count == 1)
+    }
+
+    @Test("From 22:45 until 06:00 active usage shows warm-toned Bedtime HUD with +Xm past 22:45, escalates Stage 1-3 across midnight, and clears at 06:00")
+    func bedtime2245To0600EscalatesAndWrapsMidnight() throws {
+        // Start away from Mac at 22:44 -> crossing 22:45 while away should not show Bedtime HUD yet.
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 44))
+        let config = Config(
+            pollInterval: 5,
+            stage2EscalationSeconds: 90,
+            stage3EscalationSeconds: 240,
+            nudgePulseInterval: 30
+        )
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        coordinator.handleActivitySample(idleSeconds: 60)
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 45)
+        coordinator.tick()
+        #expect(coordinator.hudState == nil)
+
+        // User becomes active at 22:50 -> Stage 1 warm amber Bedtime HUD (+5m past 22:45) + bedtime sound.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 50)
+        coordinator.handleActivitySample(idleSeconds: 1)
+        let stage1 = try #require(coordinator.hudState)
+        #expect(stage1.kind == .bedtime)
+        #expect(stage1.tone == .warmAmber)
+        #expect(stage1.stage == .stage1)
+        #expect(stage1.showsEdgeGlow == false)
+        #expect(stage1.subtitle == "+5m past 22:45")
+        #expect(effects.filter { $0 == .playSound(.bedtime) }.count == 1)
+
+        // 90s ignored (22:51:30) -> Stage 2 card with nudge pulse, sound not replayed.
+        clock.advance(by: 90)
+        coordinator.handleActivitySample(idleSeconds: 1)
+        coordinator.tick()
+        let stage2 = try #require(coordinator.hudState)
+        #expect(stage2.kind == .bedtime)
+        #expect(stage2.tone == .warmAmber)
+        #expect(stage2.stage == .stage2)
+        #expect(stage2.nudgePulseCount == 1)
+        #expect(stage2.showsEdgeGlow == false)
+        #expect(stage2.subtitle == "+6m past 22:45")
+        #expect(effects.filter { $0 == .playSound(.bedtime) }.count == 1)
+
+        // 240s ignored (22:54:00) -> Stage 3 with warm amber click-through edge glow.
+        clock.advance(by: 150)
+        coordinator.tick()
+        let stage3 = try #require(coordinator.hudState)
+        #expect(stage3.kind == .bedtime)
+        #expect(stage3.tone == .warmAmber)
+        #expect(stage3.stage == .stage3)
+        #expect(stage3.showsEdgeGlow == true)
+        #expect(stage3.subtitle == "+9m past 22:45")
+
+        // Wraps across midnight: at 00:15 next calendar day, still Bedtime (+90m past 22:45).
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 0, minute: 15)
+        coordinator.tick()
+        let postMidnight = try #require(coordinator.hudState)
+        #expect(postMidnight.kind == .bedtime)
+        #expect(postMidnight.stage == .stage3)
+        #expect(postMidnight.showsEdgeGlow == true)
+        #expect(postMidnight.subtitle == "+90m past 22:45")
+
+        // Still active at 05:59 next morning.
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 5, minute: 59)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.subtitle == "+434m past 22:45")
+
+        // At 06:00 logical day reset -> Bedtime HUD & edge glow clear completely.
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 6, minute: 0)
+        coordinator.tick()
+        #expect(coordinator.hudState == nil)
+    }
+
+    @Test("Past 22:45 Bedtime HUD offers only +10m snooze with no dismiss or Allow tonight bypass, re-arms escalation, and supports secondary hotkey")
+    func bedtimeSnoozeOnlyNoBypassAndSecondaryHotkey() throws {
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 35))
+        let config = Config(
+            taskDuration: 25 * 60,
+            activityWindow: 15,
+            pollInterval: 5,
+            stage2EscalationSeconds: 90,
+            stage3EscalationSeconds: 240,
+            bedtimeSnoozeSeconds: 10 * 60
+        )
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        // Start a 10m wrap-up timer at 22:35 -> completes cleanly at 22:45, seals session, and transitions to Bedtime HUD.
+        coordinator.handleAction(.startWrapUp)
+        #expect(coordinator.state == .runningTask(endDate: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 45)))
+
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 45)
+        coordinator.tick()
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.sessions.count == 1)
+        #expect(coordinator.sessions[0].completed == true)
+        #expect(coordinator.sessions[0].end == makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 45))
+
+        let initialBedtime = try #require(coordinator.hudState)
+        #expect(initialBedtime.kind == .bedtime)
+        #expect(initialBedtime.stage == .stage1)
+        #expect(initialBedtime.tone == .warmAmber)
+        #expect(initialBedtime.subtitle == "+0m past 22:45")
+        #expect(initialBedtime.dismissAction == nil)
+        #expect(initialBedtime.actions == [
+            HUDActionButton(title: "+10m", role: .primary, action: .snoozeBedtime)
+        ])
+        #expect(effects.filter { $0 == .playSound(.bedtime) }.count == 1)
+        #expect(effects.contains(.playSound(.taskComplete)) == false)
+
+        // Escalate all the way to Stage 3 (4 minutes ignored -> 22:49).
+        clock.advance(by: 240)
+        coordinator.tick()
+        #expect(coordinator.hudState?.stage == .stage3)
+        #expect(coordinator.hudState?.showsEdgeGlow == true)
+
+        // Attempting to dismiss, hit primary hotkey, or invoke daytime Pause cannot bypass Bedtime HUD.
+        coordinator.handleAction(.promptDismiss)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        coordinator.handleAction(.primaryHotkey)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.state == .idle)
+        coordinator.handleAction(.pause(.restOfToday))
+        #expect(coordinator.hudState?.kind == .bedtime)
+
+        // Clicking +10m snooze hides Bedtime HUD for 10 minutes (until 22:59).
+        coordinator.handleAction(.snoozeBedtime)
+        #expect(coordinator.hudState == nil)
+
+        // Active usage during the 10-minute snooze does not show Bedtime HUD or startNag.
+        clock.advance(by: 9 * 60)
+        for _ in 0..<4 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        coordinator.tick()
+        #expect(coordinator.hudState == nil)
+
+        // After 10-minute snooze expires (22:59) -> re-arms fresh at Stage 1 (+14m past 22:45) and replays bedtime sound.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 59)
+        coordinator.tick()
+        let rearmed = try #require(coordinator.hudState)
+        #expect(rearmed.kind == .bedtime)
+        #expect(rearmed.stage == .stage1)
+        #expect(rearmed.showsEdgeGlow == false)
+        #expect(rearmed.subtitle == "+14m past 22:45")
+        #expect(effects.filter { $0 == .playSound(.bedtime) }.count == 2)
+
+        // Re-armed escalation climbs back to Stage 2 -> Stage 3.
+        clock.advance(by: 90)
+        coordinator.tick()
+        #expect(coordinator.hudState?.stage == .stage2)
+        clock.advance(by: 150)
+        coordinator.tick()
+        #expect(coordinator.hudState?.stage == .stage3)
+        #expect(coordinator.hudState?.showsEdgeGlow == true)
+
+        // Secondary hotkey (⌃⌥⌘S) also triggers +10m snooze.
+        coordinator.handleAction(.secondaryHotkey)
+        #expect(coordinator.hudState == nil)
+        clock.advance(by: 10 * 60)
+        coordinator.handleActivitySample(idleSeconds: 1)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.stage == .stage1)
+        #expect(coordinator.hudState?.subtitle == "+28m past 22:45")
+    }
+
+    @Test("Bedtime guard runs every day including Saturday and Sunday and is never suppressed by daytime Pause presets")
+    func bedtimeRunsOnWeekendsAndIgnoresDaytimePausePresets() throws {
+        let cal = makeCalendar()
+        // May 9, 2026 is Saturday; May 10, 2026 is Sunday.
+        let saturdayEvening = makeDate(year: 2026, month: 5, day: 9, hour: 15, minute: 0)
+        let sundayEvening = makeDate(year: 2026, month: 5, day: 10, hour: 22, minute: 20)
+        #expect(cal.component(.weekday, from: saturdayEvening) == 7) // Saturday
+        #expect(cal.component(.weekday, from: sundayEvening) == 1)   // Sunday
+
+        // Saturday: pause for Rest of Today at 15:00 -> wind-down at 22:30 and bedtime at 22:45 STILL fire!
+        let clock = VirtualClock(start: saturdayEvening)
+        let coordinator = makeCoordinator(clock: clock, config: Config(activityWindow: 15, pollInterval: 5))
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        coordinator.handleAction(.pause(.restOfToday))
+        #expect(coordinator.isPaused == true)
+
+        // Saturday 22:30 -> wind-down fires despite Rest of Today pause.
+        clock.now = makeDate(year: 2026, month: 5, day: 9, hour: 22, minute: 30)
+        coordinator.tick()
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.hudState?.kind == .windDown)
+        #expect(coordinator.hudState?.tone == .warmAmber)
+        #expect(effects.contains(.playSound(.windDown)))
+
+        // Saturday 22:45 -> bedtime fires despite Rest of Today pause.
+        clock.now = makeDate(year: 2026, month: 5, day: 9, hour: 22, minute: 45)
+        coordinator.tick()
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.subtitle == "+0m past 22:45")
+        #expect(effects.contains(.playSound(.bedtime)))
+
+        // Sunday 06:00 -> clears bedtime and expires Saturday's pause.
+        clock.now = makeDate(year: 2026, month: 5, day: 10, hour: 6, minute: 0)
+        coordinator.tick()
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.isPaused == false)
+
+        // Sunday 22:20: pause for 1 hour (until 23:20) -> wind-down at 22:30 and bedtime at 22:45 STILL fire!
+        effects.removeAll()
+        clock.now = sundayEvening
+        coordinator.handleAction(.pause(.oneHour))
+        #expect(coordinator.isPaused == true)
+
+        clock.now = makeDate(year: 2026, month: 5, day: 10, hour: 22, minute: 30)
+        coordinator.tick()
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.hudState?.kind == .windDown)
+        #expect(effects.contains(.playSound(.windDown)))
+
+        clock.now = makeDate(year: 2026, month: 5, day: 10, hour: 22, minute: 45)
+        coordinator.tick()
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.subtitle == "+0m past 22:45")
+        #expect(effects.contains(.playSound(.bedtime)))
+    }
+
+    @Test("Custom configured wind-down, bedtime (including midnight), snooze duration, and dayStartHour govern Bedtime Guard")
+    func customConfiguredBedtimeSchedule() throws {
+        // Test custom 21:45 wind-down / 22:00 bedtime / 5m snooze / 05:00 day start.
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 11, hour: 21, minute: 44))
+        let config = Config(
+            dayStartHour: 5,
+            windDownHour: 21,
+            windDownMinute: 45,
+            bedtimeHour: 22,
+            bedtimeMinute: 0,
+            bedtimeSnoozeSeconds: 5 * 60
+        )
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        coordinator.tick()
+        #expect(coordinator.hudState == nil)
+
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 21, minute: 45)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .windDown)
+        #expect(coordinator.hudState?.title.contains("22:00") == true)
+
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 12)
+        coordinator.tick()
+        let bedtime = try #require(coordinator.hudState)
+        #expect(bedtime.kind == .bedtime)
+        #expect(bedtime.subtitle == "+12m past 22:00")
+        #expect(bedtime.actions == [HUDActionButton(title: "+5m", role: .primary, action: .snoozeBedtime)])
+
+        // +5m snooze re-arms at 22:17.
+        coordinator.handleAction(.snoozeBedtime)
+        #expect(coordinator.hudState == nil)
+        clock.advance(by: 4 * 60 + 59)
+        coordinator.tick()
+        #expect(coordinator.hudState == nil)
+        clock.advance(by: 1)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.subtitle == "+17m past 22:00")
+
+        // Clears at configured dayStartHour (05:00).
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 4, minute: 59)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .bedtime)
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 5, minute: 0)
+        coordinator.tick()
+        #expect(coordinator.hudState == nil)
+
+        // Post-midnight configured bedtime (23:45 wind-down / 00:00 bedtime).
+        let midnightClock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 11, hour: 23, minute: 45))
+        let midnightConfig = Config(
+            dayStartHour: 6,
+            windDownHour: 23,
+            windDownMinute: 45,
+            bedtimeHour: 0,
+            bedtimeMinute: 0
+        )
+        let midnightCoordinator = makeCoordinator(clock: midnightClock, config: midnightConfig)
+        midnightCoordinator.tick()
+        #expect(midnightCoordinator.hudState?.kind == .windDown)
+
+        midnightClock.now = makeDate(year: 2026, month: 5, day: 12, hour: 0, minute: 10)
+        midnightCoordinator.tick()
+        #expect(midnightCoordinator.hudState?.kind == .bedtime)
+        #expect(midnightCoordinator.hudState?.subtitle == "+10m past 00:00")
     }
 }

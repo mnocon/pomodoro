@@ -19,6 +19,7 @@ public final class PomodoroEngine {
 
     public private(set) var currentSession: Session?
     public private(set) var overtimeStartDate: Date?
+    private var currentTaskDuration: TimeInterval?
     private var pendingFinish: Date?
     private var midpointCheckedSessionID: UUID?
 
@@ -46,13 +47,13 @@ public final class PomodoroEngine {
         self.calendar = calendar
     }
 
-    public func startTask(initialPosition: DeskPosition? = nil) {
+    public func startTask(initialPosition: DeskPosition? = nil, duration: TimeInterval? = nil) {
         switch state {
         case .idle, .breakCompletePrompt:
-            beginTask(initialPosition: initialPosition)
+            beginTask(initialPosition: initialPosition, duration: duration)
         case .taskCompletePrompt:
             sealSession(completed: true)
-            beginTask(initialPosition: initialPosition)
+            beginTask(initialPosition: initialPosition, duration: duration)
         case .runningTask, .onBreak:
             break
         }
@@ -161,6 +162,7 @@ public final class PomodoroEngine {
     public func abortSession(id: UUID) {
         guard let session = currentSession, session.id == id else { return }
         currentSession = nil
+        currentTaskDuration = nil
         pendingFinish = nil
         midpointCheckedSessionID = nil
         store.remove(id: session.id)
@@ -195,9 +197,10 @@ public final class PomodoroEngine {
                 overtimeStartDate = end
                 state = .taskCompletePrompt
             } else {
+                let midpointDuration = (currentTaskDuration ?? config.taskDuration) / 2
                 if let session = currentSession,
                    midpointCheckedSessionID != session.id,
-                   now.timeIntervalSince(session.start) >= config.taskDuration / 2 {
+                   now.timeIntervalSince(session.start) >= midpointDuration {
                     midpointCheckedSessionID = session.id
                     onMidpointReached?(session)
                 }
@@ -237,8 +240,9 @@ public final class PomodoroEngine {
         }
     }
 
-    private func beginTask(initialPosition: DeskPosition? = nil) {
+    private func beginTask(initialPosition: DeskPosition? = nil, duration: TimeInterval? = nil) {
         let now = clock()
+        let length = duration ?? config.taskDuration
         overtimeStartDate = nil
         let session = Session(
             id: UUID(),
@@ -253,9 +257,10 @@ public final class PomodoroEngine {
             deskPosition: initialPosition
         )
         currentSession = session
+        currentTaskDuration = length
         midpointCheckedSessionID = nil
         store.append(session)
-        state = .runningTask(endDate: now.addingTimeInterval(config.taskDuration))
+        state = .runningTask(endDate: now.addingTimeInterval(length))
         onSessionStarted?(session)
     }
 
@@ -274,6 +279,7 @@ public final class PomodoroEngine {
         session.completed = completed
         store.update(session)
         currentSession = nil
+        currentTaskDuration = nil
         pendingFinish = nil
         midpointCheckedSessionID = nil
         onSessionSealed?(session, interactive)

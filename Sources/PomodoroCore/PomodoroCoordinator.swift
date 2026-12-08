@@ -46,6 +46,8 @@ public enum CoordinatorAction: Equatable {
     case saveDeskSample(DeskPosition)
     case overrideCurrentSessionPosition(DeskPosition)
     case toggleDeskChecksPausedToday
+    case startWrapUp
+    case snoozeBedtime
     case appWillTerminate
 }
 
@@ -61,6 +63,7 @@ public final class PomodoroCoordinator {
     private let store: SessionStoring
     private let preferences: PreferencesStoring
     private let engine: PomodoroEngine
+    private let bedtimeSchedule: BedtimeSchedule
     private let clock: Clock
     private let calendar: Calendar
     private let isDeskCalibrated: () -> Bool
@@ -82,6 +85,10 @@ public final class PomodoroCoordinator {
     private var longBreakResetSessionIDs: Set<UUID> = []
     private var postureNudgeSilencedForSessionID: UUID?
     private var meetingPostureEntries: [PostureEntry] = []
+    private var windDownTriggeredForLogicalDay: Date?
+    private var runningWrapUpSessionID: UUID?
+    private var bedtimeShownAt: Date?
+    private var bedtimeSnoozeUntil: Date = .distantPast
 
     public private(set) var hudState: HUDState?
 
@@ -106,6 +113,7 @@ public final class PomodoroCoordinator {
         let _ = deskCheckGateEnabled
         self.isDeskCalibrated = isDeskCalibrated
         self.isModalDialogShowing = isModalDialogShowing
+        self.bedtimeSchedule = BedtimeSchedule(config: config, calendar: calendar)
         self.engine = PomodoroEngine(config: config, store: store, clock: clock, calendar: calendar)
 
         wireEngine()
@@ -123,6 +131,7 @@ public final class PomodoroCoordinator {
     }
 
     public var isPaused: Bool { pauseState != nil }
+    public var bedtimePhase: BedtimePhase { bedtimeSchedule.phase(at: clock()) }
 
     public var isDeskChecksPausedToday: Bool {
         guard let pausedUntil = preferences.deskChecksPausedUntil else { return false }
@@ -246,7 +255,14 @@ public final class PomodoroCoordinator {
                 header = Self.pauseHeaderText(for: pause, remaining: pauseRemaining ?? 0)
             } else {
                 title = "🍅"
-                header = "Idle — next target: \(nextTarget.label)"
+                switch bedtimeSchedule.phase(at: now) {
+                case .daytime:
+                    header = "Idle — next target: \(nextTarget.label)"
+                case .windDown:
+                    header = "Wind down — bedtime at \(config.bedtimeTimeLabel)"
+                case .bedtime(let secondsPast):
+                    header = "Bedtime — \(bedtimeSchedule.pastBedtimeLabel(secondsPastBedtime: secondsPast))"
+                }
             }
             canStart = true
             canStop = false
@@ -359,6 +375,7 @@ public final class PomodoroCoordinator {
     public func tick() {
         refreshPauseOnTick()
         engine.tick()
+        updateBedtimeGuardOnTick()
         updateHUDOnTick()
     }
 
@@ -400,11 +417,27 @@ public final class PomodoroCoordinator {
             onStateChanged?()
         }
 
+        let now = clock()
+        let phase = bedtimeSchedule.phase(at: now)
+        if case .bedtime(let secondsPastBedtime) = phase {
+            activeAccumulated = 0
+            if engine.state == .idle,
+               hudState?.kind != .bedtime,
+               now >= bedtimeSnoozeUntil,
+               sleepStart == nil,
+               idleSeconds < config.pollInterval,
+               !isModalDialogShowing() {
+                armBedtimeHUD(now: now, secondsPastBedtime: secondsPastBedtime)
+            }
+            return
+        }
+
         let shouldNag = engine.state == .idle
             && hudState == nil
             && !isPaused
             && !isModalDialogShowing()
-        guard shouldNag, clock() >= snoozeUntil else {
+            && phase == .daytime
+        guard shouldNag, now >= snoozeUntil else {
             activeAccumulated = 0
             return
         }
@@ -431,6 +464,11 @@ public final class PomodoroCoordinator {
         sleepStart = (clock(), idleSeconds)
         if engine.state == .taskCompletePrompt {
             overtimeUnattended = true
+        }
+        if hudState?.kind == .bedtime {
+            bedtimeShownAt = nil
+            hudState = nil
+            onStateChanged?()
         }
     }
 
@@ -504,6 +542,10 @@ public final class PomodoroCoordinator {
             onStateChanged?()
         case .toggleDeskChecksPausedToday:
             toggleDeskChecksPausedToday()
+        case .startWrapUp:
+            startWrapUp()
+        case .snoozeBedtime:
+            snoozeBedtime()
         case .appWillTerminate:
             engine.appWillTerminate()
         }
@@ -650,6 +692,13 @@ public final class PomodoroCoordinator {
     }
 
     private func handlePrimaryHotkey() {
+        if hudState?.kind == .bedtime {
+            return
+        }
+        if hudState?.kind == .windDown, engine.state == .idle {
+            startWrapUp()
+            return
+        }
         if case .deskPositionCheck = hudState?.kind {
             recheckDeskPosition()
             return
@@ -680,6 +729,8 @@ public final class PomodoroCoordinator {
                 startNagShownAt = nil
                 hudState = nil
                 onStateChanged?()
+            case .bedtime:
+                snoozeBedtime()
             default:
                 break
             }
@@ -697,6 +748,10 @@ public final class PomodoroCoordinator {
             recheckDeskPosition()
         case .taskHeadsUp, .breakHeadsUp:
             engine.extend()
+        case .windDown:
+            startWrapUp()
+        case .bedtime:
+            snoozeBedtime()
         }
     }
 
@@ -712,6 +767,10 @@ public final class PomodoroCoordinator {
             onStateChanged?()
         case .deskPositionCheck:
             stayInCurrentPosture()
+        case .windDown:
+            break
+        case .bedtime:
+            snoozeBedtime()
         }
     }
 
@@ -739,6 +798,12 @@ public final class PomodoroCoordinator {
         case .deskPositionCheck:
             hudState = nil
             onStateChanged?()
+        case .windDown:
+            hudState = nil
+            onStateChanged?()
+        case .bedtime:
+            // Past bedtime cannot be dismissed or bypassed — only +10m snooze is permitted.
+            break
         }
     }
 
@@ -846,6 +911,11 @@ public final class PomodoroCoordinator {
     private func handleEngineStateChange(_ newState: PomodoroState) {
         switch newState {
         case .taskCompletePrompt:
+            if let wrapUpID = runningWrapUpSessionID,
+               engine.currentSession?.id == wrapUpID,
+               case .bedtime = bedtimeSchedule.phase(at: clock()) {
+                return
+            }
             let scheduled = engine.overtimeStartDate ?? clock()
             let wasUnattended = sleptAcrossCompletion
                 || sleepStart != nil
@@ -879,6 +949,7 @@ public final class PomodoroCoordinator {
         case .runningTask, .onBreak:
             hudState = nil
             startNagShownAt = nil
+            bedtimeShownAt = nil
             activePause = nil
             lastPauseDisplayTitle = nil
             dismissedHeadsUpEndDate = nil
@@ -891,7 +962,8 @@ public final class PomodoroCoordinator {
             overtimeUnattended = false
             lastOvertimeActiveDate = nil
             sleptAcrossCompletion = false
-            if hudState?.kind != .startNag {
+            runningWrapUpSessionID = nil
+            if hudState?.kind != .startNag && hudState?.kind != .windDown && hudState?.kind != .bedtime {
                 hudState = nil
             }
         }
@@ -945,8 +1017,167 @@ public final class PomodoroCoordinator {
                     hudState = updated
                     onStateChanged?()
                 }
+            } else if hudState?.kind == .windDown,
+                      case .windDown(let remaining) = bedtimeSchedule.phase(at: clock()) {
+                let updated = makeWindDownHUD(remainingUntilBedtime: remaining, canStartWrapUp: true)
+                if hudState != updated {
+                    hudState = updated
+                    onStateChanged?()
+                }
             }
         }
+    }
+
+    private func startWrapUp() {
+        let now = clock()
+        guard case .windDown(let remainingUntilBedtime) = bedtimeSchedule.phase(at: now),
+              remainingUntilBedtime > 0 else {
+            return
+        }
+        let duration = min(config.taskDuration, remainingUntilBedtime)
+        switch engine.state {
+        case .idle, .breakCompletePrompt, .taskCompletePrompt:
+            engine.startTask(initialPosition: nil, duration: duration)
+            runningWrapUpSessionID = engine.currentSession?.id
+        case .runningTask, .onBreak:
+            return
+        }
+    }
+
+    private func snoozeBedtime() {
+        guard hudState?.kind == .bedtime else { return }
+        bedtimeSnoozeUntil = clock().addingTimeInterval(config.bedtimeSnoozeSeconds)
+        bedtimeShownAt = nil
+        hudState = nil
+        onStateChanged?()
+    }
+
+    private func armBedtimeHUD(now: Date, secondsPastBedtime: TimeInterval) {
+        bedtimeShownAt = now
+        startNagShownAt = nil
+        hudState = makeBedtimeHUD(
+            secondsPastBedtime: secondsPastBedtime,
+            escalationElapsed: 0
+        )
+        emitSoundIfEnabled(.bedtime)
+        onStateChanged?()
+    }
+
+    private func updateBedtimeGuardOnTick() {
+        let now = clock()
+        let logicalDay = bedtimeSchedule.logicalDay(for: now)
+        switch bedtimeSchedule.phase(at: now) {
+        case .daytime:
+            bedtimeSnoozeUntil = .distantPast
+            if hudState?.kind == .windDown || hudState?.kind == .bedtime {
+                bedtimeShownAt = nil
+                hudState = nil
+                onStateChanged?()
+            }
+        case .windDown(let remainingUntilBedtime):
+            if hudState?.kind == .startNag {
+                startNagShownAt = nil
+                hudState = nil
+            }
+            if windDownTriggeredForLogicalDay != logicalDay {
+                windDownTriggeredForLogicalDay = logicalDay
+                let canWrapUp = (engine.state == .idle && remainingUntilBedtime > 0)
+                if engine.state == .idle || hudState == nil {
+                    hudState = makeWindDownHUD(
+                        remainingUntilBedtime: remainingUntilBedtime,
+                        canStartWrapUp: canWrapUp
+                    )
+                }
+                emitSoundIfEnabled(.windDown)
+                onStateChanged?()
+            }
+        case .bedtime(let secondsPastBedtime):
+            if engine.state == .taskCompletePrompt,
+               let wrapUpID = runningWrapUpSessionID,
+               engine.currentSession?.id == wrapUpID {
+                runningWrapUpSessionID = nil
+                engine.dismissPrompt()
+            }
+            if hudState?.kind == .startNag || hudState?.kind == .windDown {
+                startNagShownAt = nil
+                hudState = nil
+                onStateChanged?()
+            }
+            guard engine.state == .idle else { return }
+            if hudState?.kind == .bedtime, let shownAt = bedtimeShownAt {
+                let elapsed = max(0, now.timeIntervalSince(shownAt))
+                let updated = makeBedtimeHUD(
+                    secondsPastBedtime: secondsPastBedtime,
+                    escalationElapsed: elapsed
+                )
+                if hudState != updated {
+                    hudState = updated
+                    onStateChanged?()
+                }
+            } else if now >= bedtimeSnoozeUntil,
+                      sleepStart == nil,
+                      lastIdleSeconds < config.pollInterval,
+                      !isModalDialogShowing() {
+                armBedtimeHUD(now: now, secondsPastBedtime: secondsPastBedtime)
+            }
+        }
+    }
+
+    private func makeBedtimeHUD(
+        secondsPastBedtime: TimeInterval,
+        escalationElapsed: TimeInterval
+    ) -> HUDState {
+        let metrics = escalationMetrics(for: escalationElapsed)
+        return HUDState(
+            kind: .bedtime,
+            stage: metrics.stage,
+            tone: .warmAmber,
+            title: "Bedtime",
+            subtitle: bedtimeSchedule.pastBedtimeLabel(secondsPastBedtime: secondsPastBedtime),
+            remainingSeconds: nil,
+            overtimeSeconds: secondsPastBedtime,
+            nudgePulseCount: metrics.nudgePulseCount,
+            showsEdgeGlow: metrics.showsEdgeGlow,
+            actions: [
+                HUDActionButton(
+                    title: "+\(config.bedtimeSnoozeShortLabel)",
+                    role: .primary,
+                    action: .snoozeBedtime
+                )
+            ],
+            dismissAction: nil
+        )
+    }
+
+    private func makeWindDownHUD(remainingUntilBedtime: TimeInterval, canStartWrapUp: Bool) -> HUDState {
+        var actions: [HUDActionButton] = []
+        if canStartWrapUp, remainingUntilBedtime > 0 {
+            let duration = min(config.taskDuration, remainingUntilBedtime)
+            let label = Self.wrapUpDurationLabel(duration)
+            actions.append(
+                HUDActionButton(title: "Wrap up (\(label))", role: .primary, action: .startWrapUp)
+            )
+        }
+        return HUDState(
+            kind: .windDown,
+            stage: .stage1,
+            tone: .warmAmber,
+            title: "Wind down — bedtime at \(config.bedtimeTimeLabel)",
+            subtitle: "Wrap up your evening before \(config.bedtimeTimeLabel)",
+            remainingSeconds: remainingUntilBedtime,
+            overtimeSeconds: nil,
+            nudgePulseCount: 0,
+            showsEdgeGlow: false,
+            actions: actions,
+            dismissAction: .promptDismiss
+        )
+    }
+
+    private static func wrapUpDurationLabel(_ interval: TimeInterval) -> String {
+        if interval >= 60 {
+            return "\(Int(ceil(interval / 60)))m"
+        }
+        return "\(max(1, Int(ceil(interval))))s"
     }
 
     private func escalationMetrics(for elapsed: TimeInterval) -> (stage: EscalationStage, nudgePulseCount: Int, showsEdgeGlow: Bool) {

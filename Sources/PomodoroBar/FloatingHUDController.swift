@@ -552,6 +552,9 @@ final class FloatingHUDController: NSObject {
         if let overtime = state.overtimeSeconds, state.kind == .startNag, overtime >= 60 {
             return PomodoroCoordinator.formatOvertime(overtime)
         }
+        if state.kind == .bedtime, state.stage == .stage1 {
+            return state.subtitle
+        }
         return nil
     }
 
