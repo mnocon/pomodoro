@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hud: FloatingHUDController!
     private var soundPlayer: SoundPlayer!
     private var activity: ActivityMonitor!
+    private var calendarMonitor: CalendarMonitor!
     private var summary: SummaryWindowController!
     private var dialogs: SessionDialogController!
     private var deskDetector: DeskPositionDetector!
@@ -40,15 +41,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         summary.dayStartHour = config.dayStartHour
         hotkey = HotkeyManager()
         activity = ActivityMonitor(config: config)
+        calendarMonitor = CalendarMonitor()
 
         wireComponents()
         startTickTimer()
         activity.start()
+        calendarMonitor.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         tickTimer?.invalidate()
         tickTimer = nil
+        calendarMonitor?.stop()
         coordinator.handleAction(.appWillTerminate)
     }
 
@@ -94,6 +98,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             NSWorkspace.shared.open(self.deskDetector.samplesDirectoryURL)
         }
+        statusBar.onOpenCalendarSettings = {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+                NSWorkspace.shared.open(url)
+            }
+        }
 
         hotkey.onPrimaryHotkey = { [weak self] in
             self?.coordinator.handleAction(.primaryHotkey)
@@ -116,7 +125,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.coordinator.handleSleep(idleSeconds: idleSeconds)
         }
         activity.onWake = { [weak self] in
+            self?.calendarMonitor.refresh()
             self?.coordinator.handleWake()
+        }
+
+        calendarMonitor.onUpdate = { [weak self] status, calendars, events in
+            self?.coordinator.updateCalendarSnapshot(
+                authorizationStatus: status,
+                calendars: calendars,
+                events: events
+            )
         }
 
         hud.onAction = { [weak self] action in

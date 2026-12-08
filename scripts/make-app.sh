@@ -33,6 +33,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSCameraUsageDescription</key><string>PomodoroBar takes a brief snapshot to detect whether your desk is in the sitting or standing position.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key><string>PomodoroBar reads your calendar meetings so it can silence nudges during calls and pace focus sessions around your schedule.</string>
+    <key>NSCalendarsUsageDescription</key><string>PomodoroBar reads your calendar meetings so it can silence nudges during calls and pace focus sessions around your schedule.</string>
 </dict>
 </plist>
 EOF

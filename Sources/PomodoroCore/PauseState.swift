@@ -7,6 +7,7 @@ public enum PausePreset: Equatable, Hashable {
     case minutes(Int)
     case restOfToday
     case until(Date)
+    case untilNextMeetingEnds
 
     public static let fifteenMinutes: PausePreset = .minutes(15)
     public static let thirtyMinutes: PausePreset = .minutes(30)
