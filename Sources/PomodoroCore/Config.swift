@@ -4,34 +4,64 @@ import Foundation
 /// command-line arguments, which macOS maps into UserDefaults automatically:
 ///
 ///     swift run PomodoroBar -taskSeconds 15 -breakSeconds 10 -activityWindowSeconds 10 -snoozeSeconds 20
-struct Config {
-    let taskDuration: TimeInterval
-    let breakDuration: TimeInterval
-    let extendIncrement: TimeInterval
-    let activityWindow: TimeInterval
-    let snoozeDuration: TimeInterval
-    let pollInterval: TimeInterval
+public struct Config: Equatable {
+    public let taskDuration: TimeInterval
+    public let breakDuration: TimeInterval
+    public let extendIncrement: TimeInterval
+    public let activityWindow: TimeInterval
+    public let snoozeDuration: TimeInterval
+    public let pollInterval: TimeInterval
     /// How long the keyboard must be quiet before a fullscreen prompt
     /// accepts input — prevents in-flight typing from dismissing it.
-    let promptGuard: TimeInterval
-    /// How long the task dialog waits on NocoDB before giving up. Short on
-    /// purpose: the pomodoro clock is already running behind the dialog.
-    let nocodbTimeout: TimeInterval
+    public let promptGuard: TimeInterval
+    /// How long the task dialog waits on NocoDB before giving up.
+    public let nocodbTimeout: TimeInterval
     /// Background refresh interval for the task list shown in the menu.
-    let taskListRefresh: TimeInterval
+    public let taskListRefresh: TimeInterval
     /// Work-hours window; task mode auto-engages outside it.
-    let workDayStartHour: Int
-    let workDayEndHour: Int
+    public let workDayStartHour: Int
+    public let workDayEndHour: Int
     /// How many tasks the status bar menu lists.
-    let menuTaskLimit: Int
+    public let menuTaskLimit: Int
     /// An idle stretch at least this long during a pomodoro counts as a break
     /// already taken: the completion prompt then suggests skipping the break.
-    let awayThreshold: TimeInterval
+    public let awayThreshold: TimeInterval
     /// Hour of the day (0–23) when a new logical day begins (default: 6 AM).
-    let dayStartHour: Int
+    public let dayStartHour: Int
 
-    static func load() -> Config {
-        let defaults = UserDefaults.standard
+    public init(
+        taskDuration: TimeInterval = 25 * 60,
+        breakDuration: TimeInterval = 5 * 60,
+        extendIncrement: TimeInterval = 5 * 60,
+        activityWindow: TimeInterval = 30,
+        snoozeDuration: TimeInterval = 5 * 60,
+        pollInterval: TimeInterval = 5,
+        promptGuard: TimeInterval = 1.5,
+        nocodbTimeout: TimeInterval = 3,
+        taskListRefresh: TimeInterval = 5 * 60,
+        workDayStartHour: Int = 9,
+        workDayEndHour: Int = 17,
+        menuTaskLimit: Int = 7,
+        awayThreshold: TimeInterval = 5 * 60,
+        dayStartHour: Int = 6
+    ) {
+        self.taskDuration = taskDuration
+        self.breakDuration = breakDuration
+        self.extendIncrement = extendIncrement
+        self.activityWindow = activityWindow
+        self.snoozeDuration = snoozeDuration
+        self.pollInterval = pollInterval
+        self.promptGuard = promptGuard
+        self.nocodbTimeout = nocodbTimeout
+        self.taskListRefresh = taskListRefresh
+        self.workDayStartHour = workDayStartHour
+        self.workDayEndHour = workDayEndHour
+        self.menuTaskLimit = menuTaskLimit
+        self.awayThreshold = awayThreshold
+        self.dayStartHour = dayStartHour
+    }
+
+    public static func load(from defaults: UserDefaults = .standard) -> Config {
         func seconds(_ key: String, default def: TimeInterval) -> TimeInterval {
             let value = defaults.double(forKey: key)
             return value > 0 ? value : def
@@ -58,10 +88,10 @@ struct Config {
         )
     }
 
-    var extendLabel: String { Config.durationLabel(extendIncrement) }
-    var snoozeLabel: String { Config.durationLabel(snoozeDuration) }
+    public var extendLabel: String { Config.durationLabel(extendIncrement) }
+    public var snoozeLabel: String { Config.durationLabel(snoozeDuration) }
 
-    static func durationLabel(_ interval: TimeInterval) -> String {
+    public static func durationLabel(_ interval: TimeInterval) -> String {
         if interval >= 60 && interval.truncatingRemainder(dividingBy: 60) == 0 {
             return "\(Int(interval) / 60) min"
         }
@@ -69,7 +99,7 @@ struct Config {
     }
 }
 
-extension Calendar {
+public extension Calendar {
     /// Start of the logical day, where a new day begins at `dayStartHour` (default 6:00 AM)
     /// rather than midnight. Any timestamp between 00:00 and `dayStartHour` belongs to the
     /// previous calendar day.

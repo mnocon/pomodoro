@@ -1,4 +1,5 @@
 import Foundation
+import PomodoroCore
 
 /// What the user picked in the *Task Mode* submenu. `.auto` defers to the
 /// work-hours window; the other two are absolute.

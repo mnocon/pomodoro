@@ -3,32 +3,7 @@ import AVFoundation
 import CoreGraphics
 import CoreImage
 import Foundation
-
-enum DeskPosition: String, Codable, CaseIterable {
-    case sitting
-    case standing
-
-    var label: String {
-        switch self {
-        case .sitting: return "🪑 Sitting"
-        case .standing: return "🧍 Standing"
-        }
-    }
-
-    var shortTitle: String {
-        switch self {
-        case .sitting: return "Sitting"
-        case .standing: return "Standing"
-        }
-    }
-
-    var opposite: DeskPosition {
-        switch self {
-        case .sitting: return .standing
-        case .standing: return .sitting
-        }
-    }
-}
+import PomodoroCore
 
 struct DeskDetectionResult {
     /// Detected desk position, or `nil` if uncalibrated, uncertain, or camera failed.
@@ -489,15 +464,21 @@ private final class CameraFrameGrabber: NSObject, AVCaptureVideoDataOutputSample
     /// Selects a physical camera, filtering out virtual cameras (OBS, Elgato Virtual, etc.)
     /// and preferring an external USB webcam (like Elgato Facecam) over the built-in camera.
     private static func selectPhysicalCamera() -> AVCaptureDevice? {
+        let externalType: AVCaptureDevice.DeviceType
+        if #available(macOS 14.0, *) {
+            externalType = .external
+        } else {
+            externalType = .externalUnknown
+        }
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.external, .builtInWideAngleCamera],
+            deviceTypes: [externalType, .builtInWideAngleCamera],
             mediaType: .video,
             position: .unspecified
         )
         let physical = discovery.devices.filter { device in
             !device.localizedName.localizedCaseInsensitiveContains("virtual")
         }
-        if let external = physical.first(where: { $0.deviceType == .external }) {
+        if let external = physical.first(where: { $0.deviceType == externalType }) {
             return external
         }
         if let firstPhysical = physical.first {

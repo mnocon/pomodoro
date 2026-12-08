@@ -1,4 +1,5 @@
 import AppKit
+import PomodoroCore
 
 /// "Pomodoro History" window: all recorded sessions grouped by day (newest day
 /// first) with per-day totals in the group headers, plus a today-total footer.

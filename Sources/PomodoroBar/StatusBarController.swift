@@ -1,10 +1,12 @@
 import AppKit
+import PomodoroCore
 
-/// Owns the NSStatusItem: live countdown in the menu bar title plus the menu.
+/// Owns the NSStatusItem: renders `MenuBarState` snapshots from `PomodoroCoordinator`
+/// and dispatches user actions back to the coordinator.
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
-    private let engine: PomodoroEngine
     private let config: Config
+    private var currentState: MenuBarState
 
     private let headerItem = NSMenuItem()
     private let startItem = NSMenuItem()
@@ -20,27 +22,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let markSittingItem = NSMenuItem()
     private let markStandingItem = NSMenuItem()
 
+    var onAction: ((CoordinatorAction) -> Void)?
     var onShowSummary: (() -> Void)?
-    var onRequestStartPomodoro: (() -> Void)?
 
     // Desk position callbacks
     var lastDetectedPosition: () -> DeskPosition? = { nil }
     var sampleCounts: () -> (sitting: Int, standing: Int) = { (0, 0) }
     var onDetectDeskPosition: (() -> Void)?
     var onCaptureDeskSample: ((DeskPosition) -> Void)?
-    var onOverrideCurrentSessionPosition: ((DeskPosition) -> Void)?
     var onOpenSamplesFolder: (() -> Void)?
 
-    // Task mode hooks retained so existing code stays intact while hidden from the menu.
-    var taskModeSetting: () -> TaskModeSetting = { .off }
-    var isTaskModeActive: () -> Bool = { false }
-    var taskList: () -> [NocoDBTask] = { [] }
-    var onSelectTaskMode: ((TaskModeSetting) -> Void)?
-    var onRefreshTasks: (() -> Void)?
-    var onStartTask: ((NocoDBTask) -> Void)?
-
-    init(engine: PomodoroEngine, config: Config) {
-        self.engine = engine
+    init(initialState: MenuBarState, config: Config) {
+        self.currentState = initialState
         self.config = config
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
@@ -48,13 +41,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         statusItem.button?.font = NSFont.monospacedDigitSystemFont(
             ofSize: NSFont.systemFontSize, weight: .regular)
         statusItem.menu = buildMenu()
-        update()
+        render(initialState)
     }
 
-    /// Refresh the status bar title and menu header from the engine state.
-    func update() {
-        statusItem.button?.title = title(for: engine.state)
-        headerItem.title = headerText()
+    func render(_ state: MenuBarState) {
+        currentState = state
+        statusItem.button?.title = state.title
+        headerItem.title = state.headerText
     }
 
     // MARK: - Menu
@@ -174,20 +167,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        headerItem.title = headerText()
+        headerItem.title = currentState.headerText
 
-        let currentPos = engine.currentSession?.deskPosition ?? lastDetectedPosition()
+        let currentPos = currentState.currentSessionPosition ?? lastDetectedPosition()
         deskStatusItem.title = "Last detected: \(currentPos?.label ?? "Unknown")"
-        deskNextTargetItem.title = "Next pomodoro target: \(engine.expectedDeskPosition().label)"
+        deskNextTargetItem.title = "Next pomodoro target: \(currentState.nextExpectedPosition.label)"
         let counts = sampleCounts()
         deskSamplesCountItem.title = "Reference photos: \(counts.sitting) 🪑, \(counts.standing) 🧍"
 
-        let isRunningTask: Bool = {
-            if case .runningTask = engine.state { return true }
-            return false
-        }()
-        markSittingItem.isEnabled = isRunningTask
-        markStandingItem.isEnabled = isRunningTask
+        markSittingItem.isEnabled = currentState.canOverrideSessionPosition
+        markStandingItem.isEnabled = currentState.canOverrideSessionPosition
 
         // Refresh on every open: the user can also toggle it in System Settings.
         loginItem.isEnabled = LoginItemManager.isAvailable
@@ -195,58 +184,24 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         loginItem.toolTip = LoginItemManager.isAvailable ? nil
             : "Available only when running from PomodoroBar.app (scripts/make-app.sh)"
 
-        switch engine.state {
-        case .idle:
-            startItem.isEnabled = true
-            stopItem.isEnabled = false
-            extendItem.isEnabled = false
-            breakItem.title = "Start Break"
-            breakItem.isEnabled = true
-        case .runningTask:
-            startItem.isEnabled = false
-            stopItem.isEnabled = true
-            extendItem.isEnabled = true
-            breakItem.title = "Start Break"
-            breakItem.isEnabled = false
-        case .taskCompletePrompt:
-            startItem.isEnabled = true
-            stopItem.isEnabled = false
-            extendItem.isEnabled = true
-            breakItem.title = "Start Break"
-            breakItem.isEnabled = true
-        case .onBreak:
-            startItem.isEnabled = false
-            stopItem.isEnabled = false
-            extendItem.isEnabled = true
-            breakItem.title = "End Break"
-            breakItem.isEnabled = true
-        case .breakCompletePrompt:
-            startItem.isEnabled = true
-            stopItem.isEnabled = false
-            extendItem.isEnabled = true
-            breakItem.title = "Start Break"
-            breakItem.isEnabled = false
-        }
+        startItem.isEnabled = currentState.canStart
+        stopItem.isEnabled = currentState.canStop
+        extendItem.isEnabled = currentState.canExtend
+        breakItem.title = currentState.breakActionTitle
+        breakItem.isEnabled = currentState.canTakeBreak
     }
 
     // MARK: - Actions
 
-    @objc private func startPomodoro() {
-        if let onRequestStartPomodoro {
-            onRequestStartPomodoro()
-        } else {
-            engine.startTask()
-        }
-    }
-
-    @objc private func stopPomodoro() { engine.stop() }
-    @objc private func extendCurrent() { engine.extend() }
+    @objc private func startPomodoro() { onAction?(.requestStartPomodoro) }
+    @objc private func stopPomodoro() { onAction?(.stop) }
+    @objc private func extendCurrent() { onAction?(.extend) }
 
     @objc private func breakAction() {
-        if case .onBreak = engine.state {
-            engine.stop()
+        if case .onBreak = currentState.pomodoroState {
+            onAction?(.endBreak)
         } else {
-            engine.startBreak()
+            onAction?(.startBreak)
         }
     }
 
@@ -255,48 +210,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func detectDeskPositionNow() { onDetectDeskPosition?() }
     @objc private func saveCurrentAsSitting() { onCaptureDeskSample?(.sitting) }
     @objc private func saveCurrentAsStanding() { onCaptureDeskSample?(.standing) }
-    @objc private func markCurrentSitting() { onOverrideCurrentSessionPosition?(.sitting) }
-    @objc private func markCurrentStanding() { onOverrideCurrentSessionPosition?(.standing) }
+    @objc private func markCurrentSitting() { onAction?(.overrideCurrentSessionPosition(.sitting)) }
+    @objc private func markCurrentStanding() { onAction?(.overrideCurrentSessionPosition(.standing)) }
     @objc private func openSamplesFolder() { onOpenSamplesFolder?() }
 
     @objc private func toggleLoginItem() { try? LoginItemManager.setEnabled(!LoginItemManager.isEnabled) }
     @objc private func quit() { NSApp.terminate(nil) }
-
-    // MARK: - Formatting
-
-    private func title(for state: PomodoroState) -> String {
-        switch state {
-        case .idle:
-            return "🍅"
-        case .runningTask:
-            return "🍅 " + Self.format(engine.remaining() ?? 0)
-        case .taskCompletePrompt:
-            return "🍅 ✓"
-        case .onBreak:
-            return "☕️ " + Self.format(engine.remaining() ?? 0)
-        case .breakCompletePrompt:
-            return "☕️ ✓"
-        }
-    }
-
-    private func headerText() -> String {
-        switch engine.state {
-        case .idle:
-            return "Idle — next target: \(engine.expectedDeskPosition().label)"
-        case .runningTask:
-            let pos = engine.currentSession?.deskPosition.map { " (\($0.label))" } ?? ""
-            return "Focusing\(pos) — \(Self.format(engine.remaining() ?? 0)) left"
-        case .taskCompletePrompt:
-            return "Pomodoro complete"
-        case .onBreak:
-            return "On break — \(Self.format(engine.remaining() ?? 0)) left (next: \(engine.expectedDeskPosition().label))"
-        case .breakCompletePrompt:
-            return "Break finished — next: \(engine.expectedDeskPosition().label)"
-        }
-    }
-
-    static func format(_ interval: TimeInterval) -> String {
-        let total = Int(ceil(max(0, interval)))
-        return String(format: "%02d:%02d", total / 60, total % 60)
-    }
 }

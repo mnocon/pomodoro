@@ -1,4 +1,5 @@
 import AppKit
+import PomodoroCore
 
 /// What the user picked in the task-mode start dialog.
 enum TaskChoice {

@@ -1,11 +1,5 @@
 import AppKit
-
-enum PromptKind: Equatable {
-    case taskDone
-    case breakDone
-    case startNag
-    case deskPositionCheck(expected: DeskPosition, detected: DeskPosition?)
-}
+import PomodoroCore
 
 /// Shows a fullscreen overlay on every screen (content on the main screen,
 /// dimming on the others), above full-screen apps, on all Spaces.
@@ -181,9 +175,40 @@ final class FullscreenPromptController: NSObject {
     private var completedPosition: DeskPosition?
     private var nextExpectedPosition: DeskPosition?
     private var canSaveSample = false
+    private var renderedState: PromptState?
 
     /// True while the task-done prompt recommends Skip Break.
     var isSuggestingSkipBreak: Bool { currentKind == .taskDone && awayDuration != nil }
+
+    func render(_ state: PromptState?) {
+        if state == renderedState { return }
+        guard let state else {
+            renderedState = nil
+            hide()
+            return
+        }
+        if let previous = renderedState,
+           previous.kind == state.kind,
+           previous.awayDuration == state.awayDuration,
+           previous.completedPosition == state.completedPosition,
+           previous.nextExpectedPosition == state.nextExpectedPosition,
+           previous.canSaveSample == state.canSaveSample {
+            renderedState = state
+            setBusy(state.busyMessage)
+            return
+        }
+        renderedState = state
+        show(
+            state.kind,
+            awayDuration: state.awayDuration,
+            completedPosition: state.completedPosition,
+            nextExpectedPosition: state.nextExpectedPosition,
+            canSaveSample: state.canSaveSample
+        )
+        if let busy = state.busyMessage {
+            setBusy(busy)
+        }
+    }
 
     func show(_ kind: PromptKind,
               awayDuration: TimeInterval? = nil,

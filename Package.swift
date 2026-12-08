@@ -4,7 +4,24 @@ import PackageDescription
 let package = Package(
     name: "PomodoroBar",
     platforms: [.macOS(.v13)],
+    products: [
+        .library(name: "PomodoroCore", targets: ["PomodoroCore"]),
+        .executable(name: "PomodoroBar", targets: ["PomodoroBar"]),
+    ],
     targets: [
-        .executableTarget(name: "PomodoroBar", path: "Sources/PomodoroBar")
+        .target(
+            name: "PomodoroCore",
+            path: "Sources/PomodoroCore"
+        ),
+        .executableTarget(
+            name: "PomodoroBar",
+            dependencies: ["PomodoroCore"],
+            path: "Sources/PomodoroBar"
+        ),
+        .testTarget(
+            name: "PomodoroCoreTests",
+            dependencies: ["PomodoroCore"],
+            path: "Tests/PomodoroCoreTests"
+        ),
     ]
 )

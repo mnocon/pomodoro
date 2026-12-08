@@ -7,11 +7,14 @@ APP=build/PomodoroBar.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-if swift build -c release 2>/dev/null; then
-    cp .build/release/PomodoroBar "$APP/Contents/MacOS/PomodoroBar"
-else
-    swiftc -O -module-cache-path /tmp/pomodorobar-module-cache Sources/PomodoroBar/*.swift -o "$APP/Contents/MacOS/PomodoroBar"
+MODULE_CACHE="${CLANG_MODULE_CACHE_PATH:-/tmp/pomodoro-module-cache}"
+export CLANG_MODULE_CACHE_PATH="$MODULE_CACHE"
+export SWIFTPM_MODULECACHE_OVERRIDE="$MODULE_CACHE"
+
+if ! swift build -c release 2>/dev/null; then
+    swift build -c release --disable-sandbox
 fi
+cp .build/release/PomodoroBar "$APP/Contents/MacOS/PomodoroBar"
 
 if [ -d desk-samples ]; then
     cp -R desk-samples "$APP/Contents/Resources/desk-samples"
