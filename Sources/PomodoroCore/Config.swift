@@ -7,6 +7,10 @@ import Foundation
 public struct Config: Equatable {
     public let taskDuration: TimeInterval
     public let breakDuration: TimeInterval
+    /// Optional longer break offered after `longBreakCadence` consecutive completed pomodoros.
+    public let longBreakDuration: TimeInterval
+    /// Consecutive completed pomodoros required before offering an optional long break.
+    public let longBreakCadence: Int
     public let extendIncrement: TimeInterval
     public let activityWindow: TimeInterval
     public let snoozeDuration: TimeInterval
@@ -40,8 +44,10 @@ public struct Config: Equatable {
     public init(
         taskDuration: TimeInterval = 25 * 60,
         breakDuration: TimeInterval = 5 * 60,
+        longBreakDuration: TimeInterval = 15 * 60,
+        longBreakCadence: Int = 3,
         extendIncrement: TimeInterval = 5 * 60,
-        activityWindow: TimeInterval = 30,
+        activityWindow: TimeInterval = 120,
         snoozeDuration: TimeInterval = 5 * 60,
         pollInterval: TimeInterval = 5,
         headsUpSeconds: TimeInterval = 2 * 60,
@@ -59,6 +65,8 @@ public struct Config: Equatable {
     ) {
         self.taskDuration = taskDuration
         self.breakDuration = breakDuration
+        self.longBreakDuration = longBreakDuration
+        self.longBreakCadence = longBreakCadence
         self.extendIncrement = extendIncrement
         self.activityWindow = activityWindow
         self.snoozeDuration = snoozeDuration
@@ -89,8 +97,10 @@ public struct Config: Equatable {
         return Config(
             taskDuration: seconds("taskSeconds", default: 25 * 60),
             breakDuration: seconds("breakSeconds", default: 5 * 60),
+            longBreakDuration: seconds("longBreakSeconds", default: 15 * 60),
+            longBreakCadence: integer("longBreakCadence", default: 3),
             extendIncrement: seconds("extendSeconds", default: 5 * 60),
-            activityWindow: seconds("activityWindowSeconds", default: 30),
+            activityWindow: seconds("activityWindowSeconds", default: 120),
             snoozeDuration: seconds("snoozeSeconds", default: 5 * 60),
             pollInterval: seconds("pollSeconds", default: 5),
             headsUpSeconds: seconds("headsUpSeconds", default: 2 * 60),
@@ -110,6 +120,7 @@ public struct Config: Equatable {
 
     public var extendLabel: String { Config.durationLabel(extendIncrement) }
     public var extendShortLabel: String { Config.compactDurationLabel(extendIncrement) }
+    public var longBreakShortLabel: String { Config.compactDurationLabel(longBreakDuration) }
     public var snoozeLabel: String { Config.durationLabel(snoozeDuration) }
 
     public static func durationLabel(_ interval: TimeInterval) -> String {
@@ -139,5 +150,13 @@ public extension Calendar {
     func isDateInLogicalToday(_ date: Date, now: Date = Date(), dayStartHour: Int = 6) -> Bool {
         logicalStartOfDay(for: date, dayStartHour: dayStartHour) ==
             logicalStartOfDay(for: now, dayStartHour: dayStartHour)
+    }
+
+    /// Timestamp of the next logical day boundary (`dayStartHour:00`, default 06:00 AM) strictly after `date`.
+    func nextLogicalDayStart(after date: Date, dayStartHour: Int = 6) -> Date {
+        let currentLogicalMidnight = logicalStartOfDay(for: date, dayStartHour: dayStartHour)
+        let nextLogicalMidnight = self.date(byAdding: .day, value: 1, to: currentLogicalMidnight) ?? currentLogicalMidnight
+        return self.date(bySettingHour: dayStartHour, minute: 0, second: 0, of: nextLogicalMidnight)
+            ?? nextLogicalMidnight.addingTimeInterval(TimeInterval(dayStartHour * 3600))
     }
 }

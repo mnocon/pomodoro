@@ -58,15 +58,16 @@ public final class PomodoroEngine {
         }
     }
 
-    public func startBreak() {
+    public func startBreak(duration: TimeInterval? = nil) {
+        let length = duration ?? config.breakDuration
         switch state {
         case .taskCompletePrompt:
             sealSession(completed: true)
             overtimeStartDate = nil
-            state = .onBreak(endDate: clock().addingTimeInterval(config.breakDuration))
+            state = .onBreak(endDate: clock().addingTimeInterval(length))
         case .idle:
             overtimeStartDate = nil
-            state = .onBreak(endDate: clock().addingTimeInterval(config.breakDuration))
+            state = .onBreak(endDate: clock().addingTimeInterval(length))
         default:
             break
         }

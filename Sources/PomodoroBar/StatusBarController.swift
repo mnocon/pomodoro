@@ -9,10 +9,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var currentState: MenuBarState
 
     private let headerItem = NSMenuItem()
+    private let resumeItem = NSMenuItem()
     private let startItem = NSMenuItem()
     private let stopItem = NSMenuItem()
     private let extendItem = NSMenuItem()
     private let breakItem = NSMenuItem()
+    private let pauseItem = NSMenuItem()
+    private let pause15Item = NSMenuItem()
+    private let pause30Item = NSMenuItem()
+    private let pause60Item = NSMenuItem()
+    private let pauseRestOfTodayItem = NSMenuItem()
     private let soundsItem = NSMenuItem()
     private let loginItem = NSMenuItem()
     private let deskPositionItem = NSMenuItem()
@@ -62,6 +68,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(headerItem)
         menu.addItem(.separator())
 
+        resumeItem.title = "Resume"
+        resumeItem.target = self
+        resumeItem.action = #selector(resumePause)
+        resumeItem.isHidden = true
+        menu.addItem(resumeItem)
+
         startItem.title = "Start Pomodoro"
         startItem.target = self
         startItem.action = #selector(startPomodoro)
@@ -84,6 +96,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         breakItem.target = self
         breakItem.action = #selector(breakAction)
         menu.addItem(breakItem)
+
+        pauseItem.title = "Pause"
+        pauseItem.submenu = buildPauseMenu()
+        menu.addItem(pauseItem)
 
         menu.addItem(.separator())
 
@@ -114,6 +130,35 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
 
         return menu
+    }
+
+    private func buildPauseMenu() -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        pause15Item.title = "15 min"
+        pause15Item.target = self
+        pause15Item.action = #selector(pause15Min)
+        submenu.addItem(pause15Item)
+
+        pause30Item.title = "30 min"
+        pause30Item.target = self
+        pause30Item.action = #selector(pause30Min)
+        submenu.addItem(pause30Item)
+
+        pause60Item.title = "1 hour"
+        pause60Item.target = self
+        pause60Item.action = #selector(pause1Hour)
+        submenu.addItem(pause60Item)
+
+        submenu.addItem(.separator())
+
+        pauseRestOfTodayItem.title = "Rest of Today"
+        pauseRestOfTodayItem.target = self
+        pauseRestOfTodayItem.action = #selector(pauseRestOfToday)
+        submenu.addItem(pauseRestOfTodayItem)
+
+        return submenu
     }
 
     private func buildDeskPositionMenu() -> NSMenu {
@@ -199,9 +244,24 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         extendItem.isEnabled = currentState.canExtend
         breakItem.title = currentState.breakActionTitle
         breakItem.isEnabled = currentState.canTakeBreak
+
+        resumeItem.isHidden = !currentState.isPaused
+        resumeItem.isEnabled = currentState.isPaused
+
+        let activePreset = currentState.pauseState?.preset
+        pause15Item.state = (activePreset == .fifteenMinutes) ? .on : .off
+        pause30Item.state = (activePreset == .thirtyMinutes) ? .on : .off
+        pause60Item.state = (activePreset == .oneHour) ? .on : .off
+        pauseRestOfTodayItem.state = (activePreset == .restOfToday) ? .on : .off
     }
 
     // MARK: - Actions
+
+    @objc private func resumePause() { onAction?(.resume) }
+    @objc private func pause15Min() { onAction?(.pause(.fifteenMinutes)) }
+    @objc private func pause30Min() { onAction?(.pause(.thirtyMinutes)) }
+    @objc private func pause1Hour() { onAction?(.pause(.oneHour)) }
+    @objc private func pauseRestOfToday() { onAction?(.pause(.restOfToday)) }
 
     @objc private func startPomodoro() { onAction?(.requestStartPomodoro) }
     @objc private func stopPomodoro() { onAction?(.stop) }

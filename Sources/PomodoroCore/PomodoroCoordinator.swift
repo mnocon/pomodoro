@@ -15,12 +15,16 @@ public struct MenuBarState: Equatable {
     public let breakActionTitle: String
     public let canOverrideSessionPosition: Bool
     public let soundsEnabled: Bool
+    public let isPaused: Bool
+    public let pauseState: PauseState?
+    public let pauseRemainingSeconds: TimeInterval?
 }
 
 public enum CoordinatorAction: Equatable {
     case startPomodoro(initialPosition: DeskPosition? = nil)
     case requestStartPomodoro
     case startBreak
+    case startLongBreak
     case endBreak
     case stop
     case extend
@@ -28,6 +32,8 @@ public enum CoordinatorAction: Equatable {
     case primaryHotkey
     case secondaryHotkey
     case toggleSounds
+    case pause(PausePreset)
+    case resume
     case promptPrimary
     case promptSecondary
     case promptDismiss
@@ -49,12 +55,15 @@ public final class PomodoroCoordinator {
     private let preferences: PreferencesStoring
     private let engine: PomodoroEngine
     private let clock: Clock
+    private let calendar: Calendar
     private let deskCheckGateEnabled: Bool
     private let isDeskCalibrated: () -> Bool
     private let isModalDialogShowing: () -> Bool
 
     private var activeAccumulated: TimeInterval = 0
     private var snoozeUntil: Date = .distantPast
+    private var activePause: PauseState?
+    private var lastPauseDisplayTitle: String?
     private var longestAway: TimeInterval = 0
     private var lastIdleSeconds: TimeInterval = 0
     private var sleepStart: (date: Date, idle: TimeInterval)?
@@ -65,6 +74,7 @@ public final class PomodoroCoordinator {
     private var overtimeUnattended = false
     private var lastOvertimeActiveDate: Date?
     private var sleptAcrossCompletion = false
+    private var longBreakResetSessionIDs: Set<UUID> = []
 
     public private(set) var hudState: HUDState?
     public private(set) var isCheckingDeskPosition = false
@@ -86,6 +96,7 @@ public final class PomodoroCoordinator {
         self.store = store
         self.preferences = preferences
         self.clock = clock
+        self.calendar = calendar
         self.deskCheckGateEnabled = deskCheckGateEnabled
         self.isDeskCalibrated = isDeskCalibrated
         self.isModalDialogShowing = isModalDialogShowing
@@ -100,6 +111,30 @@ public final class PomodoroCoordinator {
     public var remaining: TimeInterval? { engine.remaining() }
     public var soundsEnabled: Bool { preferences.soundsEnabled }
 
+    public var pauseState: PauseState? {
+        guard let pause = activePause, clock() < pause.until else { return nil }
+        return pause
+    }
+
+    public var isPaused: Bool { pauseState != nil }
+
+    /// Number of completed pomodoros in the current logical day since the last long break.
+    public var consecutiveCompletedPomodoros: Int {
+        let now = clock()
+        let currentCompletedID: UUID? = (engine.state == .taskCompletePrompt) ? engine.currentSession?.id : nil
+        return store.sessions.filter { session in
+            guard !longBreakResetSessionIDs.contains(session.id) else { return false }
+            guard calendar.isDateInLogicalToday(session.start, now: now, dayStartHour: config.dayStartHour) else {
+                return false
+            }
+            return session.completed || session.id == currentCompletedID
+        }.count
+    }
+
+    public var shouldOfferLongBreak: Bool {
+        config.longBreakCadence > 0 && consecutiveCompletedPomodoros >= config.longBreakCadence
+    }
+
     public func expectedDeskPosition() -> DeskPosition {
         engine.expectedDeskPosition()
     }
@@ -110,6 +145,9 @@ public final class PomodoroCoordinator {
         let overtimeSecs = engine.overtime()
         let nextTarget = engine.expectedDeskPosition()
         let currentPos = engine.currentSession?.deskPosition
+        let now = clock()
+        let currentPause = pauseState
+        let pauseRemaining = currentPause.map { max(0, $0.until.timeIntervalSince(now)) }
 
         let title: String
         let header: String
@@ -122,13 +160,18 @@ public final class PomodoroCoordinator {
 
         switch currentState {
         case .idle:
-            title = "🍅"
-            header = "Idle — next target: \(nextTarget.label)"
+            if let pause = currentPause {
+                title = Self.pauseMenuBarTitle(for: pause, remaining: pauseRemaining ?? 0)
+                header = Self.pauseHeaderText(for: pause, remaining: pauseRemaining ?? 0)
+            } else {
+                title = "🍅"
+                header = "Idle — next target: \(nextTarget.label)"
+            }
             canStart = true
             canStop = false
             canExtend = false
             canTakeBreak = true
-            breakActionTitle = "Start Break"
+            breakActionTitle = "Take Break Now"
             canOverride = false
         case .runningTask:
             let formatted = Self.formatDuration(remainingSecs ?? 0)
@@ -187,8 +230,35 @@ public final class PomodoroCoordinator {
             canTakeBreak: canTakeBreak,
             breakActionTitle: breakActionTitle,
             canOverrideSessionPosition: canOverride,
-            soundsEnabled: preferences.soundsEnabled
+            soundsEnabled: preferences.soundsEnabled,
+            isPaused: currentPause != nil,
+            pauseState: currentPause,
+            pauseRemainingSeconds: pauseRemaining
         )
+    }
+
+    public static func formatPauseRemaining(_ interval: TimeInterval) -> String {
+        let totalMinutes = max(1, Int(ceil(max(0, interval) / 60)))
+        if totalMinutes >= 60 {
+            let hours = totalMinutes / 60
+            let minutes = totalMinutes % 60
+            return minutes == 0 ? "\(hours)h" : "\(hours)h \(minutes)m"
+        }
+        return "\(totalMinutes)m"
+    }
+
+    private static func pauseMenuBarTitle(for pause: PauseState, remaining: TimeInterval) -> String {
+        if pause.preset == .restOfToday {
+            return "🍅 ⏸ Today"
+        }
+        return "🍅 ⏸ \(formatPauseRemaining(remaining))"
+    }
+
+    private static func pauseHeaderText(for pause: PauseState, remaining: TimeInterval) -> String {
+        if pause.preset == .restOfToday {
+            return "Paused for rest of today"
+        }
+        return "Paused — \(formatPauseRemaining(remaining)) left"
     }
 
     public static func formatDuration(_ interval: TimeInterval) -> String {
@@ -202,8 +272,29 @@ public final class PomodoroCoordinator {
     }
 
     public func tick() {
+        refreshPauseOnTick()
         engine.tick()
         updateHUDOnTick()
+    }
+
+    private func refreshPauseOnTick() {
+        guard let pause = activePause else {
+            lastPauseDisplayTitle = nil
+            return
+        }
+        let now = clock()
+        if now >= pause.until {
+            activePause = nil
+            lastPauseDisplayTitle = nil
+            activeAccumulated = 0
+            onStateChanged?()
+            return
+        }
+        let currentTitle = Self.pauseMenuBarTitle(for: pause, remaining: pause.until.timeIntervalSince(now))
+        if currentTitle != lastPauseDisplayTitle {
+            lastPauseDisplayTitle = currentTitle
+            onStateChanged?()
+        }
     }
 
     public func handleActivitySample(idleSeconds: TimeInterval) {
@@ -218,8 +309,15 @@ public final class PomodoroCoordinator {
             }
         }
 
+        if let pause = activePause, clock() >= pause.until {
+            activePause = nil
+            lastPauseDisplayTitle = nil
+            onStateChanged?()
+        }
+
         let shouldNag = engine.state == .idle
             && hudState == nil
+            && !isPaused
             && !isModalDialogShowing()
             && !isCheckingDeskPosition
         guard shouldNag, clock() >= snoozeUntil else {
@@ -277,6 +375,8 @@ public final class PomodoroCoordinator {
             requestStartPomodoro()
         case .startBreak:
             engine.startBreak()
+        case .startLongBreak:
+            startLongBreak()
         case .endBreak:
             if case .onBreak = engine.state {
                 engine.stop()
@@ -294,6 +394,10 @@ public final class PomodoroCoordinator {
         case .toggleSounds:
             preferences.soundsEnabled.toggle()
             onStateChanged?()
+        case .pause(let preset):
+            applyPause(preset)
+        case .resume:
+            resumeFromPause()
         case .promptPrimary:
             handlePromptPrimary()
         case .promptSecondary:
@@ -509,6 +613,53 @@ public final class PomodoroCoordinator {
         activeAccumulated = 0
     }
 
+    private func applyPause(_ preset: PausePreset) {
+        let now = clock()
+        let until: Date
+        switch preset {
+        case .minutes(let minutes):
+            until = now.addingTimeInterval(TimeInterval(max(1, minutes) * 60))
+        case .restOfToday:
+            until = calendar.nextLogicalDayStart(after: now, dayStartHour: config.dayStartHour)
+        case .until(let target):
+            guard target > now else { return }
+            until = target
+        }
+
+        let newPause = PauseState(preset: preset, until: until, isDaytimePause: true)
+        activePause = newPause
+        lastPauseDisplayTitle = Self.pauseMenuBarTitle(for: newPause, remaining: until.timeIntervalSince(now))
+        activeAccumulated = 0
+
+        if engine.state == .taskCompletePrompt || engine.state == .breakCompletePrompt {
+            engine.dismissPrompt()
+        }
+        if hudState?.kind == .startNag {
+            startNagShownAt = nil
+            hudState = nil
+        }
+        onStateChanged?()
+    }
+
+    private func resumeFromPause() {
+        guard activePause != nil else { return }
+        activePause = nil
+        lastPauseDisplayTitle = nil
+        activeAccumulated = 0
+        onStateChanged?()
+    }
+
+    private func startLongBreak() {
+        switch engine.state {
+        case .taskCompletePrompt, .idle:
+            engine.startBreak(duration: config.longBreakDuration)
+            longBreakResetSessionIDs.formUnion(store.sessions.map(\.id))
+            onStateChanged?()
+        default:
+            break
+        }
+    }
+
     private func longestAwaySoFar() -> TimeInterval {
         var current = lastIdleSeconds
         if let sleep = sleepStart {
@@ -592,6 +743,8 @@ public final class PomodoroCoordinator {
         case .runningTask, .onBreak:
             hudState = nil
             startNagShownAt = nil
+            activePause = nil
+            lastPauseDisplayTitle = nil
             dismissedHeadsUpEndDate = nil
             headsUpSoundPlayedEndDate = nil
             overtimeUnattended = false
@@ -760,12 +913,19 @@ public final class PomodoroCoordinator {
         busyMessage: String? = nil
     ) -> HUDState {
         let suggestingSkip = awayDuration != nil
+        let offersLongBreak = shouldOfferLongBreak
         var actions: [HUDActionButton] = []
         if suggestingSkip {
             actions.append(HUDActionButton(title: "Skip Break", role: .primary, action: .skipBreak))
             actions.append(HUDActionButton(title: "Break (\(Config.compactDurationLabel(config.breakDuration)))", role: .secondary, action: .promptPrimary))
+            if offersLongBreak {
+                actions.append(HUDActionButton(title: "Long Break (\(config.longBreakShortLabel))", role: .secondary, action: .startLongBreak))
+            }
         } else {
             actions.append(HUDActionButton(title: "Break (\(Config.compactDurationLabel(config.breakDuration)))", role: .primary, action: .promptPrimary))
+            if offersLongBreak {
+                actions.append(HUDActionButton(title: "Long Break (\(config.longBreakShortLabel))", role: .secondary, action: .startLongBreak))
+            }
             actions.append(HUDActionButton(title: "+\(config.extendShortLabel)", role: .secondary, action: .promptSecondary))
             actions.append(HUDActionButton(title: "Skip Break", role: .subtle, action: .skipBreak))
         }
@@ -842,7 +1002,10 @@ public final class PomodoroCoordinator {
             showsEdgeGlow: metrics.showsEdgeGlow,
             actions: [
                 HUDActionButton(title: "Start Focus", role: .primary, action: .promptPrimary),
-                HUDActionButton(title: "Snooze \(Config.compactDurationLabel(config.snoozeDuration))", role: .secondary, action: .promptSecondary),
+                HUDActionButton(title: "Pause 15m", role: .secondary, action: .pause(.fifteenMinutes)),
+                HUDActionButton(title: "30m", role: .subtle, action: .pause(.thirtyMinutes)),
+                HUDActionButton(title: "1h", role: .subtle, action: .pause(.oneHour)),
+                HUDActionButton(title: "Rest of today", role: .subtle, action: .pause(.restOfToday)),
             ],
             dismissAction: .promptDismiss,
             nextExpectedPosition: nextExpectedPosition,

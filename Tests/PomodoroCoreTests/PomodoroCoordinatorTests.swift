@@ -837,4 +837,322 @@ struct PomodoroCoordinatorTests {
         #expect(coordinator.state == .onBreak(endDate: makeDate(hour: 9, minute: 55)))
         #expect(coordinator.hudState == nil)
     }
+
+    @Test("Default idle nudge triggers after 2 minutes (120s) of sustained activity and escalates across Stages 1 to 3")
+    func defaultTwoMinuteIdleNudgeTriggersAndEscalates() {
+        let suiteName = "dev.marek.pomodorobar.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let defaultConfig = Config.load(from: defaults)
+        #expect(defaultConfig.activityWindow == 120)
+        #expect(Config().activityWindow == 120)
+
+        defaults.set(90.0, forKey: "activityWindowSeconds")
+        #expect(Config.load(from: defaults).activityWindow == 90)
+
+        let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
+        let coordinator = makeCoordinator(clock: clock, config: Config())
+
+        // 23 active 5s polls = 115s -> still no idle nudge.
+        for _ in 0..<23 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState == nil)
+
+        // 24th active poll = 120s -> triggers Stage 1 idle startNag HUD.
+        coordinator.handleActivitySample(idleSeconds: 1)
+        #expect(coordinator.hudState?.kind == .startNag)
+        #expect(coordinator.hudState?.stage == .stage1)
+        #expect(coordinator.hudState?.showsEdgeGlow == false)
+
+        // Escalates to Stage 2 at 90s if ignored.
+        clock.advance(by: 90)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .startNag)
+        #expect(coordinator.hudState?.stage == .stage2)
+        #expect(coordinator.hudState?.showsEdgeGlow == false)
+
+        // Escalates to Stage 3 with edge glow at 240s if ignored.
+        clock.advance(by: 150)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .startNag)
+        #expect(coordinator.hudState?.stage == .stage3)
+        #expect(coordinator.hudState?.showsEdgeGlow == true)
+    }
+
+    @Test("Timed Pause presets (15m, 30m, 1h) suppress nudges, show remaining menu bar duration, expire cleanly, and Resume ends pause immediately")
+    func timedPausePresetsSuppressNudgesExpireAndResume() {
+        let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
+        let config = Config(activityWindow: 15, pollInterval: 5)
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        // Trigger startNag first to verify pausing dismisses it.
+        for _ in 0..<3 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState?.kind == .startNag)
+
+        // Pause 30m -> clears HUD, shows paused indicator in menu bar.
+        let pauseStart = clock.now
+        coordinator.handleAction(.pause(.thirtyMinutes))
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.pauseState?.preset == .thirtyMinutes)
+        #expect(coordinator.pauseState?.until == pauseStart.addingTimeInterval(30 * 60))
+        #expect(coordinator.pauseState?.isDaytimePause == true)
+        #expect(coordinator.menuBarState.isPaused == true)
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ 30m")
+
+        // Advance 2m -> remaining duration updates to 28m and sustained activity stays suppressed.
+        var stateChanges = 0
+        coordinator.onStateChanged = { stateChanges += 1 }
+        clock.advance(by: 2 * 60)
+        coordinator.tick()
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ 28m")
+        #expect(stateChanges > 0)
+
+        for _ in 0..<6 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState == nil)
+
+        // Pause 15m overwrites existing pause cleanly.
+        coordinator.handleAction(.pause(.fifteenMinutes))
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ 15m")
+
+        // Advance past 15m expiry -> pause clears automatically on tick and nudges resume.
+        clock.advance(by: 15 * 60)
+        coordinator.tick()
+        #expect(coordinator.isPaused == false)
+        #expect(coordinator.menuBarState.isPaused == false)
+        #expect(coordinator.menuBarState.title == "🍅")
+
+        for _ in 0..<3 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState?.kind == .startNag)
+
+        // Pause 1h -> shows "🍅 ⏸ 1h", then one-click Resume ends pause immediately.
+        coordinator.handleAction(.pause(.oneHour))
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.menuBarState.isPaused == true)
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ 1h")
+
+        clock.advance(by: 5 * 60)
+        coordinator.tick()
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ 55m")
+
+        coordinator.handleAction(.resume)
+        #expect(coordinator.isPaused == false)
+        #expect(coordinator.pauseState == nil)
+        #expect(coordinator.menuBarState.isPaused == false)
+        #expect(coordinator.menuBarState.title == "🍅")
+
+        // Activity immediately accumulates again after Resume.
+        for _ in 0..<3 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState?.kind == .startNag)
+    }
+
+    @Test("Rest of today pause expires at next 06:00 logical day boundary and idle HUD exposes all Pause presets")
+    func restOfTodayPauseAndIdleHUDPresetButtons() {
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 10, hour: 14, minute: 0))
+        let config = Config(activityWindow: 15, pollInterval: 5, dayStartHour: 6)
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        // Trigger idle startNag HUD and verify all 4 Pause presets are offered on the HUD.
+        for _ in 0..<3 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        let hudActions = coordinator.hudState?.actions ?? []
+        #expect(coordinator.hudState?.kind == .startNag)
+        #expect(hudActions.contains(where: { $0.action == .pause(.fifteenMinutes) }))
+        #expect(hudActions.contains(where: { $0.action == .pause(.thirtyMinutes) }))
+        #expect(hudActions.contains(where: { $0.action == .pause(.oneHour) }))
+        #expect(hudActions.contains(where: { $0.action == .pause(.restOfToday) }))
+
+        // Invoke Rest of today from the HUD action -> pauses until May 11 at 06:00.
+        coordinator.handleAction(.pause(.restOfToday))
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.pauseState?.preset == .restOfToday)
+        #expect(coordinator.pauseState?.until == makeDate(year: 2026, month: 5, day: 11, hour: 6, minute: 0))
+        #expect(coordinator.pauseState?.isDaytimePause == true)
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ Today")
+
+        // Still paused at 05:59 next morning; activity suppressed.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 5, minute: 59)
+        coordinator.tick()
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ Today")
+        for _ in 0..<3 {
+            coordinator.handleActivitySample(idleSeconds: 1)
+            clock.advance(by: 5)
+        }
+        #expect(coordinator.hudState == nil)
+
+        // At 06:00 next morning -> pause expires cleanly.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 6, minute: 0)
+        coordinator.tick()
+        #expect(coordinator.isPaused == false)
+        #expect(coordinator.menuBarState.title == "🍅")
+
+        // Late-night post-midnight case: pausing for Rest of today at 02:00 pauses until 06:00 the SAME morning.
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 2, minute: 0)
+        coordinator.handleAction(.pause(.restOfToday))
+        #expect(coordinator.pauseState?.until == makeDate(year: 2026, month: 5, day: 12, hour: 6, minute: 0))
+        #expect(coordinator.menuBarState.title == "🍅 ⏸ Today")
+    }
+
+    @Test("Take Break Now in menu bar starts a timed break immediately from idle (even while paused)")
+    func takeBreakNowStartsBreakFromIdleAndClearsPause() {
+        let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
+        let config = Config(breakDuration: 5 * 60)
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        // When idle, menu bar advertises "Take Break Now" and enables it.
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.menuBarState.canTakeBreak == true)
+        #expect(coordinator.menuBarState.breakActionTitle == "Take Break Now")
+
+        // Even while paused, Take Break Now is available, clears pause, and starts timed break immediately.
+        coordinator.handleAction(.pause(.thirtyMinutes))
+        #expect(coordinator.isPaused == true)
+        #expect(coordinator.menuBarState.canTakeBreak == true)
+        #expect(coordinator.menuBarState.breakActionTitle == "Take Break Now")
+
+        coordinator.handleAction(.startBreak)
+        #expect(coordinator.isPaused == false)
+        #expect(coordinator.state == .onBreak(endDate: makeDate(hour: 9, minute: 5)))
+        #expect(coordinator.menuBarState.title == "☕️ 05:00")
+        #expect(coordinator.menuBarState.breakActionTitle == "End Break")
+
+        // Break finishes normally into breakCompletePrompt.
+        clock.advance(by: 5 * 60)
+        coordinator.tick()
+        #expect(coordinator.state == .breakCompletePrompt)
+        #expect(coordinator.hudState?.kind == .breakDone)
+
+        // Starting a pomodoro while paused also clears pause cleanly.
+        coordinator.handleAction(.promptDismiss)
+        coordinator.handleAction(.pause(.fifteenMinutes))
+        #expect(coordinator.isPaused == true)
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        #expect(coordinator.isPaused == false)
+        #expect(coordinator.state == .runningTask(endDate: makeDate(hour: 9, minute: 30)))
+    }
+
+    @Test("Optional Long Break (15m) is offered after 3+ consecutive completed pomodoros and resets on long break or new logical day")
+    func optionalLongBreakOfferedAfterThreeConsecutivePomodorosAndResets() {
+        let suiteName = "dev.marek.pomodorobar.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let defaultConfig = Config.load(from: defaults)
+        #expect(defaultConfig.longBreakDuration == 15 * 60)
+        #expect(defaultConfig.longBreakCadence == 3)
+
+        defaults.set(20.0 * 60, forKey: "longBreakSeconds")
+        defaults.set(2, forKey: "longBreakCadence")
+        let customLoaded = Config.load(from: defaults)
+        #expect(customLoaded.longBreakDuration == 20 * 60)
+        #expect(customLoaded.longBreakCadence == 2)
+
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 10, hour: 9, minute: 0))
+        let config = Config(
+            taskDuration: 25 * 60,
+            breakDuration: 5 * 60,
+            longBreakDuration: 15 * 60,
+            longBreakCadence: 3,
+            dayStartHour: 6
+        )
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        // Pomodoro #1 completes -> Break (5m) only, no Long Break.
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .taskDone)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.title == "Break (5m)" }) == true)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == false)
+
+        coordinator.handleAction(.startBreak)
+        clock.advance(by: 5 * 60)
+        coordinator.tick()
+
+        // Pomodoro #2 completes -> extend once and re-complete; still counts as 2 (no double counting).
+        coordinator.handleAction(.startPomodoro(initialPosition: .standing))
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == false)
+
+        coordinator.handleAction(.extend)
+        clock.advance(by: 5 * 60)
+        coordinator.tick()
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == false)
+
+        coordinator.handleAction(.startBreak)
+        clock.advance(by: 5 * 60)
+        coordinator.tick()
+
+        // Pomodoro #3 completes -> offers BOTH Break (5m) and Long Break (15m)!
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .taskDone)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.title == "Break (5m)" }) == true)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.title == "Long Break (15m)" && $0.action == .startLongBreak }) == true)
+
+        // User declines long break on #3 (takes short 5m break) -> #4 STILL offers Long Break (15m).
+        coordinator.handleAction(.startBreak)
+        clock.advance(by: 5 * 60)
+        coordinator.tick()
+
+        coordinator.handleAction(.startPomodoro(initialPosition: .standing))
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.hudState?.actions.contains(where: { $0.title == "Long Break (15m)" && $0.action == .startLongBreak }) == true)
+
+        // User takes Long Break (15m) -> starts 15m timed break, seals session #4, resets consecutive count!
+        let longBreakStart = clock.now
+        coordinator.handleAction(.startLongBreak)
+        #expect(coordinator.state == .onBreak(endDate: longBreakStart.addingTimeInterval(15 * 60)))
+        #expect(coordinator.menuBarState.title == "☕️ 15:00")
+        #expect(coordinator.sessions.filter(\.completed).count == 4)
+
+        clock.advance(by: 15 * 60)
+        coordinator.tick()
+        #expect(coordinator.state == .breakCompletePrompt)
+
+        // Pomodoro #5 (first after long break) -> count reset to 1, no Long Break offered.
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == false)
+        coordinator.handleAction(.promptDismiss)
+
+        // Complete 2 more (#6, #7 -> streak = 3) without taking a long break, then cross 06:00 next logical day.
+        for _ in 0..<2 {
+            coordinator.handleAction(.startPomodoro(initialPosition: .standing))
+            clock.advance(by: 25 * 60)
+            coordinator.tick()
+            coordinator.handleAction(.promptDismiss)
+        }
+
+        // Next logical day at 09:00 -> streak resets cleanly so first pomodoro of new day does NOT offer Long Break.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 9, minute: 0)
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.hudState?.kind == .taskDone)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == false)
+    }
 }
