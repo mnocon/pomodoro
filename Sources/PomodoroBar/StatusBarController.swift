@@ -11,6 +11,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let headerItem = NSMenuItem()
     private let balanceHeaderItem = NSMenuItem()
     private let resumeItem = NSMenuItem()
+    private let endMeetingEarlyItem = NSMenuItem()
     private let startItem = NSMenuItem()
     private let stopItem = NSMenuItem()
     private let extendItem = NSMenuItem()
@@ -19,7 +20,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let pause15Item = NSMenuItem()
     private let pause30Item = NSMenuItem()
     private let pause60Item = NSMenuItem()
+    private let pauseUntilNextMeetingEndsItem = NSMenuItem()
     private let pauseRestOfTodayItem = NSMenuItem()
+    private let calendarsItem = NSMenuItem()
+    private let calendarsSubmenu = NSMenu()
     private let soundsItem = NSMenuItem()
     private let loginItem = NSMenuItem()
     private let deskPositionItem = NSMenuItem()
@@ -33,6 +37,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     var onAction: ((CoordinatorAction) -> Void)?
     var onShowSummary: (() -> Void)?
+    var onOpenCalendarSettings: (() -> Void)?
 
     // Desk position callbacks
     var lastDetectedPosition: () -> DeskPosition? = { nil }
@@ -79,6 +84,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         resumeItem.isHidden = true
         menu.addItem(resumeItem)
 
+        endMeetingEarlyItem.title = "End Meeting Early"
+        endMeetingEarlyItem.target = self
+        endMeetingEarlyItem.action = #selector(endMeetingEarly)
+        endMeetingEarlyItem.isHidden = true
+        menu.addItem(endMeetingEarlyItem)
+
         startItem.title = "Start Pomodoro"
         startItem.target = self
         startItem.action = #selector(startPomodoro)
@@ -111,6 +122,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         deskPositionItem.title = "Desk Position"
         deskPositionItem.submenu = buildDeskPositionMenu()
         menu.addItem(deskPositionItem)
+
+        calendarsSubmenu.autoenablesItems = false
+        calendarsItem.title = "Calendars"
+        calendarsItem.submenu = calendarsSubmenu
+        menu.addItem(calendarsItem)
 
         let summaryItem = NSMenuItem(title: "History…",
                                      action: #selector(showSummary), keyEquivalent: "")
@@ -155,6 +171,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         pause60Item.target = self
         pause60Item.action = #selector(pause1Hour)
         submenu.addItem(pause60Item)
+
+        pauseUntilNextMeetingEndsItem.title = "Until Next Meeting Ends"
+        pauseUntilNextMeetingEndsItem.target = self
+        pauseUntilNextMeetingEndsItem.action = #selector(pauseUntilNextMeetingEnds)
+        pauseUntilNextMeetingEndsItem.isHidden = true
+        submenu.addItem(pauseUntilNextMeetingEndsItem)
 
         submenu.addItem(.separator())
 
@@ -265,20 +287,91 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         resumeItem.isHidden = !currentState.isPaused
         resumeItem.isEnabled = currentState.isPaused
 
+        endMeetingEarlyItem.isHidden = !currentState.canEndMeetingEarly
+        endMeetingEarlyItem.isEnabled = currentState.canEndMeetingEarly
+
         let activePreset = currentState.pauseState?.preset
         pause15Item.state = (activePreset == .fifteenMinutes) ? .on : .off
         pause30Item.state = (activePreset == .thirtyMinutes) ? .on : .off
         pause60Item.state = (activePreset == .oneHour) ? .on : .off
+        pauseUntilNextMeetingEndsItem.isHidden = !currentState.canPauseUntilNextMeetingEnds
+        pauseUntilNextMeetingEndsItem.isEnabled = currentState.canPauseUntilNextMeetingEnds
+        pauseUntilNextMeetingEndsItem.state = (activePreset == .untilNextMeetingEnds) ? .on : .off
         pauseRestOfTodayItem.state = (activePreset == .restOfToday) ? .on : .off
+
+        rebuildCalendarsMenu()
+    }
+
+    private func rebuildCalendarsMenu() {
+        calendarsSubmenu.removeAllItems()
+        switch currentState.calendarAuthorizationStatus {
+        case .denied, .restricted:
+            let statusItem = NSMenuItem(title: "Calendar Access Denied", action: nil, keyEquivalent: "")
+            statusItem.isEnabled = false
+            calendarsSubmenu.addItem(statusItem)
+
+            let openSettings = NSMenuItem(
+                title: "Open Calendar Privacy Settings…",
+                action: #selector(openCalendarSettings),
+                keyEquivalent: ""
+            )
+            openSettings.target = self
+            calendarsSubmenu.addItem(openSettings)
+
+        case .notDetermined:
+            let statusItem = NSMenuItem(title: "Requesting Calendar Access…", action: nil, keyEquivalent: "")
+            statusItem.isEnabled = false
+            calendarsSubmenu.addItem(statusItem)
+
+        case .authorized:
+            let calendars = currentState.availableCalendars.sorted { lhs, rhs in
+                let cmp = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return (lhs.sourceTitle ?? "") < (rhs.sourceTitle ?? "")
+            }
+            if calendars.isEmpty {
+                let emptyItem = NSMenuItem(title: "No Calendars Available", action: nil, keyEquivalent: "")
+                emptyItem.isEnabled = false
+                calendarsSubmenu.addItem(emptyItem)
+                return
+            }
+            let titleCounts = Dictionary(grouping: calendars, by: \.title).mapValues(\.count)
+            for cal in calendars {
+                let displayTitle: String
+                if (titleCounts[cal.title] ?? 0) > 1, let source = cal.sourceTitle, !source.isEmpty {
+                    displayTitle = "\(cal.title) (\(source))"
+                } else {
+                    displayTitle = cal.title
+                }
+                let item = NSMenuItem(
+                    title: displayTitle,
+                    action: #selector(toggleCalendarItem(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = cal.id
+                item.state = currentState.selectedCalendarIDs.contains(cal.id) ? .on : .off
+                calendarsSubmenu.addItem(item)
+            }
+        }
     }
 
     // MARK: - Actions
 
     @objc private func resumePause() { onAction?(.resume) }
+    @objc private func endMeetingEarly() { onAction?(.endMeetingEarly) }
     @objc private func pause15Min() { onAction?(.pause(.fifteenMinutes)) }
     @objc private func pause30Min() { onAction?(.pause(.thirtyMinutes)) }
     @objc private func pause1Hour() { onAction?(.pause(.oneHour)) }
+    @objc private func pauseUntilNextMeetingEnds() { onAction?(.pause(.untilNextMeetingEnds)) }
     @objc private func pauseRestOfToday() { onAction?(.pause(.restOfToday)) }
+
+    @objc private func toggleCalendarItem(_ sender: NSMenuItem) {
+        guard let calendarID = sender.representedObject as? String else { return }
+        onAction?(.toggleCalendarSelection(calendarID))
+    }
+
+    @objc private func openCalendarSettings() { onOpenCalendarSettings?() }
 
     @objc private func startPomodoro() { onAction?(.requestStartPomodoro) }
     @objc private func stopPomodoro() { onAction?(.stop) }

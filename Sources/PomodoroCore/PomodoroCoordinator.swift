@@ -22,6 +22,15 @@ public struct MenuBarState: Equatable {
     public let pauseState: PauseState?
     public let pauseRemainingSeconds: TimeInterval?
     public let isDeskChecksPausedToday: Bool
+    public let isInMeeting: Bool
+    public let activeMeetingBlock: MeetingBlock?
+    public let nextMeetingBlock: MeetingBlock?
+    public let meetingRemainingSeconds: TimeInterval?
+    public let canEndMeetingEarly: Bool
+    public let canPauseUntilNextMeetingEnds: Bool
+    public let calendarAuthorizationStatus: CalendarAuthorizationStatus
+    public let availableCalendars: [CalendarInfo]
+    public let selectedCalendarIDs: Set<String>
 }
 
 public enum CoordinatorAction: Equatable {
@@ -46,6 +55,8 @@ public enum CoordinatorAction: Equatable {
     case saveDeskSample(DeskPosition)
     case overrideCurrentSessionPosition(DeskPosition)
     case toggleDeskChecksPausedToday
+    case toggleCalendarSelection(String)
+    case endMeetingEarly
     case appWillTerminate
 }
 
@@ -82,6 +93,12 @@ public final class PomodoroCoordinator {
     private var longBreakResetSessionIDs: Set<UUID> = []
     private var postureNudgeSilencedForSessionID: UUID?
     private var meetingPostureEntries: [PostureEntry] = []
+    private var rawCalendarEvents: [CalendarEventSnapshot] = []
+    private var earlyEndedEventIDs: Set<String> = []
+    private var lastObservedActiveMeeting: MeetingBlock?
+    private var lastMeetingDisplayTitle: String?
+    public private(set) var calendarAuthorizationStatus: CalendarAuthorizationStatus = .notDetermined
+    public private(set) var availableCalendars: [CalendarInfo] = []
 
     public private(set) var hudState: HUDState?
 
@@ -127,6 +144,62 @@ public final class PomodoroCoordinator {
     public var isDeskChecksPausedToday: Bool {
         guard let pausedUntil = preferences.deskChecksPausedUntil else { return false }
         return clock() < pausedUntil
+    }
+
+    public var selectedCalendarIDs: Set<String> {
+        if let saved = preferences.selectedCalendarIDs {
+            return saved
+        }
+        return Set(availableCalendars.filter(\.isEnabledByDefault).map(\.id))
+    }
+
+    public var meetingBlocks: [MeetingBlock] {
+        guard calendarAuthorizationStatus == .authorized else { return [] }
+        return MeetingSchedule.buildBlocks(
+            from: rawCalendarEvents,
+            selectedCalendarIDs: selectedCalendarIDs,
+            suppressedEventIDs: earlyEndedEventIDs
+        )
+    }
+
+    public var activeMeetingBlock: MeetingBlock? {
+        let now = clock()
+        return meetingBlocks.first { $0.contains(now) }
+    }
+
+    public var nextMeetingBlock: MeetingBlock? {
+        let now = clock()
+        return meetingBlocks.first { $0.startDate > now }
+    }
+
+    public var isInMeeting: Bool {
+        activeMeetingBlock != nil
+    }
+
+    public func updateCalendarSnapshot(
+        authorizationStatus: CalendarAuthorizationStatus = .authorized,
+        calendars: [CalendarInfo],
+        events: [CalendarEventSnapshot]
+    ) {
+        self.calendarAuthorizationStatus = authorizationStatus
+        self.availableCalendars = calendars
+        if authorizationStatus == .authorized {
+            if preferences.selectedCalendarIDs == nil, !calendars.isEmpty {
+                preferences.selectedCalendarIDs = Set(calendars.filter(\.isEnabledByDefault).map(\.id))
+            }
+            self.rawCalendarEvents = events
+        } else {
+            self.rawCalendarEvents = []
+        }
+        refreshMeetingState(allowBreatherOnEnd: false, forceNotify: true)
+    }
+
+    public func updateCalendarEvents(_ events: [CalendarEventSnapshot]) {
+        if calendarAuthorizationStatus == .notDetermined {
+            calendarAuthorizationStatus = .authorized
+        }
+        rawCalendarEvents = events
+        refreshMeetingState(allowBreatherOnEnd: false, forceNotify: true)
     }
 
     /// Number of completed pomodoros in the current logical day since the last long break.
@@ -229,9 +302,12 @@ public final class PomodoroCoordinator {
         let now = clock()
         let currentPause = pauseState
         let pauseRemaining = currentPause.map { max(0, $0.until.timeIntervalSince(now)) }
+        let activeMeeting = activeMeetingBlock
+        let nextMeeting = nextMeetingBlock
+        let meetingRemaining = activeMeeting.map { $0.remaining(at: now) }
 
-        let title: String
-        let header: String
+        var title: String
+        var header: String
         let canStart: Bool
         let canStop: Bool
         let canExtend: Bool
@@ -297,6 +373,12 @@ public final class PomodoroCoordinator {
             canOverride = false
         }
 
+        if let meeting = activeMeeting {
+            let remaining = meetingRemaining ?? 0
+            title = Self.meetingMenuBarTitle(remaining: remaining)
+            header = Self.meetingHeaderText(for: meeting, remaining: remaining)
+        }
+
         return MenuBarState(
             title: title,
             headerText: header,
@@ -318,7 +400,16 @@ public final class PomodoroCoordinator {
             isPaused: currentPause != nil,
             pauseState: currentPause,
             pauseRemainingSeconds: pauseRemaining,
-            isDeskChecksPausedToday: isDeskChecksPausedToday
+            isDeskChecksPausedToday: isDeskChecksPausedToday,
+            isInMeeting: activeMeeting != nil,
+            activeMeetingBlock: activeMeeting,
+            nextMeetingBlock: nextMeeting,
+            meetingRemainingSeconds: meetingRemaining,
+            canEndMeetingEarly: activeMeeting != nil,
+            canPauseUntilNextMeetingEnds: (activeMeeting ?? nextMeeting) != nil,
+            calendarAuthorizationStatus: calendarAuthorizationStatus,
+            availableCalendars: availableCalendars,
+            selectedCalendarIDs: selectedCalendarIDs
         )
     }
 
@@ -346,6 +437,23 @@ public final class PomodoroCoordinator {
         return "Paused — \(formatPauseRemaining(remaining)) left"
     }
 
+    public static func formatMeetingRemaining(_ interval: TimeInterval) -> String {
+        let totalMinutes = max(1, Int(ceil(max(0, interval) / 60)))
+        return "\(totalMinutes)m"
+    }
+
+    private static func meetingMenuBarTitle(remaining: TimeInterval) -> String {
+        "📅 In meeting (\(formatMeetingRemaining(remaining)) left)"
+    }
+
+    private static func meetingHeaderText(for block: MeetingBlock, remaining: TimeInterval) -> String {
+        let rem = formatMeetingRemaining(remaining)
+        if block.title.isEmpty {
+            return "In meeting (\(rem) left)"
+        }
+        return "In meeting: \(block.title) (\(rem) left)"
+    }
+
     public static func formatDuration(_ interval: TimeInterval) -> String {
         let total = Int(ceil(max(0, interval)))
         return String(format: "%02d:%02d", total / 60, total % 60)
@@ -358,8 +466,52 @@ public final class PomodoroCoordinator {
 
     public func tick() {
         refreshPauseOnTick()
+        refreshMeetingState(allowBreatherOnEnd: true, forceNotify: false)
         engine.tick()
         updateHUDOnTick()
+    }
+
+    private func refreshMeetingState(allowBreatherOnEnd: Bool, forceNotify: Bool) {
+        let now = clock()
+        let currentActive = activeMeetingBlock
+        let previousActive = lastObservedActiveMeeting
+        var changed = forceNotify
+
+        if let active = currentActive {
+            let newTitle = Self.meetingMenuBarTitle(remaining: active.remaining(at: now))
+            if previousActive == nil {
+                activeAccumulated = 0
+                startNagShownAt = nil
+                if hudState != nil {
+                    hudState = nil
+                }
+                changed = true
+            }
+            if newTitle != lastMeetingDisplayTitle || previousActive?.id != active.id {
+                lastMeetingDisplayTitle = newTitle
+                changed = true
+            }
+            lastObservedActiveMeeting = active
+        } else {
+            if let ended = previousActive {
+                lastObservedActiveMeeting = nil
+                lastMeetingDisplayTitle = nil
+                activeAccumulated = 0
+                changed = true
+                if allowBreatherOnEnd, engine.state == .idle, !isPaused {
+                    hudState = makePostMeetingBreatherHUD(
+                        endedMeeting: ended,
+                        nextExpectedPosition: postureSuggestion().position
+                    )
+                }
+            } else {
+                lastMeetingDisplayTitle = nil
+            }
+        }
+
+        if changed {
+            onStateChanged?()
+        }
     }
 
     private func refreshPauseOnTick() {
@@ -403,6 +555,7 @@ public final class PomodoroCoordinator {
         let shouldNag = engine.state == .idle
             && hudState == nil
             && !isPaused
+            && !isInMeeting
             && !isModalDialogShowing()
         guard shouldNag, clock() >= snoozeUntil else {
             activeAccumulated = 0
@@ -504,6 +657,10 @@ public final class PomodoroCoordinator {
             onStateChanged?()
         case .toggleDeskChecksPausedToday:
             toggleDeskChecksPausedToday()
+        case .toggleCalendarSelection(let calendarID):
+            toggleCalendarSelection(calendarID)
+        case .endMeetingEarly:
+            endMeetingEarly()
         case .appWillTerminate:
             engine.appWillTerminate()
         }
@@ -536,7 +693,7 @@ public final class PomodoroCoordinator {
                 if case .deskPositionCheck = hudState?.kind {
                     hudState = nil
                 }
-            } else if !isSilenced, hudState?.kind != .taskHeadsUp {
+            } else if !isSilenced, !isInMeeting, hudState?.kind != .taskHeadsUp {
                 hudState = makeDeskPositionCheckHUD(
                     suggestion: suggestion,
                     detected: detected,
@@ -621,8 +778,38 @@ public final class PomodoroCoordinator {
         onStateChanged?()
     }
 
+    private func toggleCalendarSelection(_ calendarID: String) {
+        var selection = selectedCalendarIDs
+        if selection.contains(calendarID) {
+            selection.remove(calendarID)
+        } else {
+            selection.insert(calendarID)
+        }
+        preferences.selectedCalendarIDs = selection
+        refreshMeetingState(allowBreatherOnEnd: false, forceNotify: true)
+    }
+
+    private func endMeetingEarly() {
+        guard let current = activeMeetingBlock else { return }
+        earlyEndedEventIDs.formUnion(current.eventIDs)
+        if activePause?.preset == .untilNextMeetingEnds {
+            activePause = nil
+            lastPauseDisplayTitle = nil
+        }
+        lastObservedActiveMeeting = nil
+        lastMeetingDisplayTitle = nil
+        activeAccumulated = 0
+        if engine.state == .idle && !isPaused {
+            hudState = makePostMeetingBreatherHUD(
+                endedMeeting: current,
+                nextExpectedPosition: postureSuggestion().position
+            )
+        }
+        onStateChanged?()
+    }
+
     private func shouldRunAutomaticDeskChecks() -> Bool {
-        isDeskCalibrated() && !isDeskChecksPausedToday
+        isDeskCalibrated() && !isDeskChecksPausedToday && !isInMeeting
     }
 
     private func setPromptBusy(_ message: String?) {
@@ -654,6 +841,10 @@ public final class PomodoroCoordinator {
             recheckDeskPosition()
             return
         }
+        if hudState?.kind == .postMeetingBreather {
+            engine.startBreak()
+            return
+        }
         if hudState?.isSuggestingSkipBreak == true {
             requestStartPomodoro()
             return
@@ -680,6 +871,10 @@ public final class PomodoroCoordinator {
                 startNagShownAt = nil
                 hudState = nil
                 onStateChanged?()
+            case .postMeetingBreather:
+                snoozeNag()
+                hudState = nil
+                onStateChanged?()
             default:
                 break
             }
@@ -689,7 +884,7 @@ public final class PomodoroCoordinator {
     private func handlePromptPrimary() {
         guard let kind = hudState?.kind else { return }
         switch kind {
-        case .taskDone:
+        case .taskDone, .postMeetingBreather:
             engine.startBreak()
         case .breakDone, .startNag:
             requestStartPomodoro()
@@ -712,6 +907,8 @@ public final class PomodoroCoordinator {
             onStateChanged?()
         case .deskPositionCheck:
             stayInCurrentPosture()
+        case .postMeetingBreather:
+            requestStartPomodoro()
         }
     }
 
@@ -739,6 +936,10 @@ public final class PomodoroCoordinator {
         case .deskPositionCheck:
             hudState = nil
             onStateChanged?()
+        case .postMeetingBreather:
+            activeAccumulated = 0
+            hudState = nil
+            onStateChanged?()
         }
     }
 
@@ -758,6 +959,11 @@ public final class PomodoroCoordinator {
         case .until(let target):
             guard target > now else { return }
             until = target
+        case .untilNextMeetingEnds:
+            guard let target = (activeMeetingBlock ?? nextMeetingBlock)?.endDate, target > now else {
+                return
+            }
+            until = target
         }
 
         let newPause = PauseState(preset: preset, until: until, isDaytimePause: true)
@@ -768,7 +974,7 @@ public final class PomodoroCoordinator {
         if engine.state == .taskCompletePrompt || engine.state == .breakCompletePrompt {
             engine.dismissPrompt()
         }
-        if hudState?.kind == .startNag {
+        if hudState?.kind == .startNag || hudState?.kind == .postMeetingBreather {
             startNagShownAt = nil
             hudState = nil
         }
@@ -854,15 +1060,19 @@ public final class PomodoroCoordinator {
             overtimeUnattended = wasUnattended
             lastOvertimeActiveDate = wasUnattended ? nil : scheduled
 
-            let away = longestAwaySoFar()
-            hudState = makeTaskDoneHUD(
-                overtimeSeconds: engine.overtime() ?? 0,
-                awayDuration: away >= config.awayThreshold ? away : nil,
-                completedPosition: engine.currentSession?.deskPosition,
-                nextExpectedPosition: postureSuggestion().position
-            )
+            if isInMeeting {
+                hudState = nil
+            } else {
+                let away = longestAwaySoFar()
+                hudState = makeTaskDoneHUD(
+                    overtimeSeconds: engine.overtime() ?? 0,
+                    awayDuration: away >= config.awayThreshold ? away : nil,
+                    completedPosition: engine.currentSession?.deskPosition,
+                    nextExpectedPosition: postureSuggestion().position
+                )
+                emitSoundIfEnabled(.taskComplete)
+            }
             onEffect?(.reloadHistory)
-            emitSoundIfEnabled(.taskComplete)
             onStateChanged?()
             if let sessionID = engine.currentSession?.id, shouldRunAutomaticDeskChecks() {
                 onEffect?(.requestDeskCheck(.sessionComplete(sessionID)))
@@ -871,11 +1081,15 @@ public final class PomodoroCoordinator {
         case .breakCompletePrompt:
             overtimeUnattended = false
             lastOvertimeActiveDate = nil
-            hudState = makeBreakDoneHUD(
-                overtimeSeconds: engine.overtime() ?? 0,
-                nextExpectedPosition: postureSuggestion().position
-            )
-            emitSoundIfEnabled(.breakComplete)
+            if isInMeeting {
+                hudState = nil
+            } else {
+                hudState = makeBreakDoneHUD(
+                    overtimeSeconds: engine.overtime() ?? 0,
+                    nextExpectedPosition: postureSuggestion().position
+                )
+                emitSoundIfEnabled(.breakComplete)
+            }
         case .runningTask, .onBreak:
             hudState = nil
             startNagShownAt = nil
@@ -891,7 +1105,7 @@ public final class PomodoroCoordinator {
             overtimeUnattended = false
             lastOvertimeActiveDate = nil
             sleptAcrossCompletion = false
-            if hudState?.kind != .startNag {
+            if hudState?.kind != .startNag && hudState?.kind != .postMeetingBreather {
                 hudState = nil
             }
         }
@@ -976,6 +1190,13 @@ public final class PomodoroCoordinator {
 
     private func updateHeadsUpIfNeeded() {
         guard config.headsUpSeconds > 0 else { return }
+        if isInMeeting {
+            if hudState?.kind == .taskHeadsUp || hudState?.kind == .breakHeadsUp {
+                hudState = nil
+                onStateChanged?()
+            }
+            return
+        }
         switch engine.state {
         case .runningTask(let end):
             guard dismissedHeadsUpEndDate != end else { return }
@@ -1124,6 +1345,20 @@ public final class PomodoroCoordinator {
         busyMessage: String? = nil
     ) -> HUDState {
         let metrics = escalationMetrics(for: elapsedSeconds)
+        var actions: [HUDActionButton] = [
+            HUDActionButton(title: "Start Focus", role: .primary, action: .promptPrimary),
+            HUDActionButton(title: "Pause 15m", role: .secondary, action: .pause(.fifteenMinutes)),
+            HUDActionButton(title: "30m", role: .subtle, action: .pause(.thirtyMinutes)),
+            HUDActionButton(title: "1h", role: .subtle, action: .pause(.oneHour)),
+        ]
+        if (activeMeetingBlock ?? nextMeetingBlock) != nil {
+            actions.append(
+                HUDActionButton(title: "Until meeting ends", role: .subtle, action: .pause(.untilNextMeetingEnds))
+            )
+        }
+        actions.append(
+            HUDActionButton(title: "Rest of today", role: .subtle, action: .pause(.restOfToday))
+        )
         return HUDState(
             kind: .startNag,
             stage: metrics.stage,
@@ -1133,13 +1368,7 @@ public final class PomodoroCoordinator {
             overtimeSeconds: elapsedSeconds,
             nudgePulseCount: metrics.nudgePulseCount,
             showsEdgeGlow: metrics.showsEdgeGlow,
-            actions: [
-                HUDActionButton(title: "Start Focus", role: .primary, action: .promptPrimary),
-                HUDActionButton(title: "Pause 15m", role: .secondary, action: .pause(.fifteenMinutes)),
-                HUDActionButton(title: "30m", role: .subtle, action: .pause(.thirtyMinutes)),
-                HUDActionButton(title: "1h", role: .subtle, action: .pause(.oneHour)),
-                HUDActionButton(title: "Rest of today", role: .subtle, action: .pause(.restOfToday)),
-            ],
+            actions: actions,
             dismissAction: .promptDismiss,
             nextExpectedPosition: nextExpectedPosition,
             busyMessage: busyMessage
@@ -1188,6 +1417,45 @@ public final class PomodoroCoordinator {
             nextExpectedPosition: expected,
             postureNudgeStrength: suggestion.strength,
             canSaveSample: canSaveSample
+        )
+    }
+
+    private func makePostMeetingBreatherHUD(
+        endedMeeting: MeetingBlock,
+        nextExpectedPosition: DeskPosition
+    ) -> HUDState {
+        let subtitle: String
+        if endedMeeting.title.isEmpty {
+            subtitle = "Take a quick breather · Next: \(nextExpectedPosition.label)"
+        } else {
+            subtitle = "\(endedMeeting.title) · Next: \(nextExpectedPosition.label)"
+        }
+        return HUDState(
+            kind: .postMeetingBreather,
+            stage: .stage1,
+            tone: .accent,
+            title: "Meeting ended",
+            subtitle: subtitle,
+            showsEdgeGlow: false,
+            actions: [
+                HUDActionButton(
+                    title: "Break \(Config.compactDurationLabel(config.breakDuration))",
+                    role: .primary,
+                    action: .startBreak
+                ),
+                HUDActionButton(
+                    title: "Start Focus",
+                    role: .secondary,
+                    action: .requestStartPomodoro
+                ),
+                HUDActionButton(
+                    title: "Pause 15m",
+                    role: .subtle,
+                    action: .pause(.fifteenMinutes)
+                ),
+            ],
+            dismissAction: .promptDismiss,
+            nextExpectedPosition: nextExpectedPosition
         )
     }
 }

@@ -30,6 +30,7 @@ public enum HUDKind: Equatable {
     case breakDone
     case startNag
     case deskPositionCheck(expected: DeskPosition, detected: DeskPosition?)
+    case postMeetingBreather
 }
 
 /// Declarative action button rendered by the floating HUD.
