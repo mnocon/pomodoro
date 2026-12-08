@@ -11,9 +11,17 @@ public struct Config: Equatable {
     public let activityWindow: TimeInterval
     public let snoozeDuration: TimeInterval
     public let pollInterval: TimeInterval
-    /// How long the keyboard must be quiet before a fullscreen prompt
-    /// accepts input — prevents in-flight typing from dismissing it.
-    public let promptGuard: TimeInterval
+    /// Seconds remaining before a running pomodoro or break triggers a gentle heads-up pill.
+    public let headsUpSeconds: TimeInterval
+    /// Elapsed seconds before an ignored prompt escalates from Stage 1 (pill) to Stage 2 (card).
+    public let stage2EscalationSeconds: TimeInterval
+    /// Elapsed seconds before an ignored prompt escalates from Stage 2 (card) to Stage 3 (edge glow).
+    public let stage3EscalationSeconds: TimeInterval
+    /// Interval between gentle visual nudge pulses once in Stage 2+.
+    public let nudgePulseInterval: TimeInterval
+    /// Idle stretch during overtime after which the prompt is considered unattended,
+    /// falling back to the scheduled finish timestamp when sealing the session.
+    public let overtimeIdleThreshold: TimeInterval
     /// How long the task dialog waits on NocoDB before giving up.
     public let nocodbTimeout: TimeInterval
     /// Background refresh interval for the task list shown in the menu.
@@ -36,7 +44,11 @@ public struct Config: Equatable {
         activityWindow: TimeInterval = 30,
         snoozeDuration: TimeInterval = 5 * 60,
         pollInterval: TimeInterval = 5,
-        promptGuard: TimeInterval = 1.5,
+        headsUpSeconds: TimeInterval = 2 * 60,
+        stage2EscalationSeconds: TimeInterval = 90,
+        stage3EscalationSeconds: TimeInterval = 240,
+        nudgePulseInterval: TimeInterval = 30,
+        overtimeIdleThreshold: TimeInterval = 60,
         nocodbTimeout: TimeInterval = 3,
         taskListRefresh: TimeInterval = 5 * 60,
         workDayStartHour: Int = 9,
@@ -51,7 +63,11 @@ public struct Config: Equatable {
         self.activityWindow = activityWindow
         self.snoozeDuration = snoozeDuration
         self.pollInterval = pollInterval
-        self.promptGuard = promptGuard
+        self.headsUpSeconds = headsUpSeconds
+        self.stage2EscalationSeconds = stage2EscalationSeconds
+        self.stage3EscalationSeconds = stage3EscalationSeconds
+        self.nudgePulseInterval = nudgePulseInterval
+        self.overtimeIdleThreshold = overtimeIdleThreshold
         self.nocodbTimeout = nocodbTimeout
         self.taskListRefresh = taskListRefresh
         self.workDayStartHour = workDayStartHour
@@ -77,7 +93,11 @@ public struct Config: Equatable {
             activityWindow: seconds("activityWindowSeconds", default: 30),
             snoozeDuration: seconds("snoozeSeconds", default: 5 * 60),
             pollInterval: seconds("pollSeconds", default: 5),
-            promptGuard: seconds("promptGuardSeconds", default: 1.5),
+            headsUpSeconds: seconds("headsUpSeconds", default: 2 * 60),
+            stage2EscalationSeconds: seconds("stage2EscalationSeconds", default: 90),
+            stage3EscalationSeconds: seconds("stage3EscalationSeconds", default: 240),
+            nudgePulseInterval: seconds("nudgePulseInterval", default: 30),
+            overtimeIdleThreshold: seconds("overtimeIdleThreshold", default: 60),
             nocodbTimeout: seconds("nocodbTimeoutSeconds", default: 3),
             taskListRefresh: seconds("taskListRefreshSeconds", default: 5 * 60),
             workDayStartHour: integer("workDayStartHour", default: 9),
@@ -89,6 +109,7 @@ public struct Config: Equatable {
     }
 
     public var extendLabel: String { Config.durationLabel(extendIncrement) }
+    public var extendShortLabel: String { Config.compactDurationLabel(extendIncrement) }
     public var snoozeLabel: String { Config.durationLabel(snoozeDuration) }
 
     public static func durationLabel(_ interval: TimeInterval) -> String {
@@ -96,6 +117,13 @@ public struct Config: Equatable {
             return "\(Int(interval) / 60) min"
         }
         return "\(Int(interval)) s"
+    }
+
+    public static func compactDurationLabel(_ interval: TimeInterval) -> String {
+        if interval >= 60 && interval.truncatingRemainder(dividingBy: 60) == 0 {
+            return "\(Int(interval) / 60)m"
+        }
+        return "\(Int(interval))s"
     }
 }
 

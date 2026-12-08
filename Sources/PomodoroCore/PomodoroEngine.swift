@@ -18,6 +18,7 @@ public final class PomodoroEngine {
     private let calendar: Calendar
 
     public private(set) var currentSession: Session?
+    public private(set) var overtimeStartDate: Date?
     private var pendingFinish: Date?
     private var midpointCheckedSessionID: UUID?
 
@@ -30,6 +31,7 @@ public final class PomodoroEngine {
     public var onSessionStarted: ((Session) -> Void)?
     public var onMidpointReached: ((Session) -> Void)?
     public var onSessionSealed: ((Session, _ interactive: Bool) -> Void)?
+    public var resolveCompletedFinishDate: ((_ scheduledFinish: Date, _ now: Date) -> Date)?
     public var isTaskModeActive: (() -> Bool)?
 
     public init(
@@ -60,8 +62,10 @@ public final class PomodoroEngine {
         switch state {
         case .taskCompletePrompt:
             sealSession(completed: true)
+            overtimeStartDate = nil
             state = .onBreak(endDate: clock().addingTimeInterval(config.breakDuration))
         case .idle:
+            overtimeStartDate = nil
             state = .onBreak(endDate: clock().addingTimeInterval(config.breakDuration))
         default:
             break
@@ -74,9 +78,11 @@ public final class PomodoroEngine {
             sealSession(completed: false)
             state = .idle
         case .onBreak, .breakCompletePrompt:
+            overtimeStartDate = nil
             state = .idle
         case .taskCompletePrompt:
             sealSession(completed: true)
+            overtimeStartDate = nil
             state = .idle
         case .idle:
             break
@@ -92,8 +98,10 @@ public final class PomodoroEngine {
             state = .onBreak(endDate: end.addingTimeInterval(increment))
         case .taskCompletePrompt:
             pendingFinish = nil
+            overtimeStartDate = nil
             state = .runningTask(endDate: clock().addingTimeInterval(increment))
         case .breakCompletePrompt:
+            overtimeStartDate = nil
             state = .onBreak(endDate: clock().addingTimeInterval(increment))
         case .idle:
             break
@@ -104,8 +112,10 @@ public final class PomodoroEngine {
         switch state {
         case .taskCompletePrompt:
             sealSession(completed: true)
+            overtimeStartDate = nil
             state = .idle
         case .breakCompletePrompt:
+            overtimeStartDate = nil
             state = .idle
         default:
             break
@@ -181,6 +191,7 @@ public final class PomodoroEngine {
         case .runningTask(let end):
             if end.timeIntervalSince(now) <= 0 {
                 pendingFinish = end
+                overtimeStartDate = end
                 state = .taskCompletePrompt
             } else {
                 if let session = currentSession,
@@ -193,11 +204,14 @@ public final class PomodoroEngine {
             }
         case .onBreak(let end):
             if end.timeIntervalSince(now) <= 0 {
+                overtimeStartDate = end
                 state = .breakCompletePrompt
             } else {
                 onTick?()
             }
-        default:
+        case .taskCompletePrompt, .breakCompletePrompt:
+            onTick?()
+        case .idle:
             break
         }
     }
@@ -212,8 +226,19 @@ public final class PomodoroEngine {
         }
     }
 
+    public func overtime() -> TimeInterval? {
+        guard let start = overtimeStartDate else { return nil }
+        switch state {
+        case .taskCompletePrompt, .breakCompletePrompt:
+            return max(0, clock().timeIntervalSince(start))
+        default:
+            return nil
+        }
+    }
+
     private func beginTask(initialPosition: DeskPosition? = nil) {
         let now = clock()
+        overtimeStartDate = nil
         let session = Session(
             id: UUID(),
             start: now,
@@ -235,7 +260,16 @@ public final class PomodoroEngine {
 
     private func sealSession(completed: Bool, interactive: Bool = true) {
         guard var session = currentSession else { return }
-        session.end = completed ? (pendingFinish ?? clock()) : clock()
+        let now = clock()
+        if completed {
+            if let scheduled = pendingFinish {
+                session.end = resolveCompletedFinishDate?(scheduled, now) ?? scheduled
+            } else {
+                session.end = now
+            }
+        } else {
+            session.end = now
+        }
         session.completed = completed
         store.update(session)
         currentSession = nil

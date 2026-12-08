@@ -1,46 +1,11 @@
 import Foundation
 
-public enum PromptKind: Equatable {
-    case taskDone
-    case breakDone
-    case startNag
-    case deskPositionCheck(expected: DeskPosition, detected: DeskPosition?)
-}
-
-public struct PromptState: Equatable {
-    public let kind: PromptKind
-    public let awayDuration: TimeInterval?
-    public let completedPosition: DeskPosition?
-    public let nextExpectedPosition: DeskPosition?
-    public let canSaveSample: Bool
-    public let busyMessage: String?
-
-    public init(
-        kind: PromptKind,
-        awayDuration: TimeInterval? = nil,
-        completedPosition: DeskPosition? = nil,
-        nextExpectedPosition: DeskPosition? = nil,
-        canSaveSample: Bool = false,
-        busyMessage: String? = nil
-    ) {
-        self.kind = kind
-        self.awayDuration = awayDuration
-        self.completedPosition = completedPosition
-        self.nextExpectedPosition = nextExpectedPosition
-        self.canSaveSample = canSaveSample
-        self.busyMessage = busyMessage
-    }
-
-    public var isSuggestingSkipBreak: Bool {
-        kind == .taskDone && awayDuration != nil
-    }
-}
-
 public struct MenuBarState: Equatable {
     public let title: String
     public let headerText: String
     public let pomodoroState: PomodoroState
     public let remainingSeconds: TimeInterval?
+    public let overtimeSeconds: TimeInterval?
     public let currentSessionPosition: DeskPosition?
     public let nextExpectedPosition: DeskPosition
     public let canStart: Bool
@@ -49,6 +14,7 @@ public struct MenuBarState: Equatable {
     public let canTakeBreak: Bool
     public let breakActionTitle: String
     public let canOverrideSessionPosition: Bool
+    public let soundsEnabled: Bool
 }
 
 public enum CoordinatorAction: Equatable {
@@ -60,6 +26,8 @@ public enum CoordinatorAction: Equatable {
     case extend
     case skipBreak
     case primaryHotkey
+    case secondaryHotkey
+    case toggleSounds
     case promptPrimary
     case promptSecondary
     case promptDismiss
@@ -70,6 +38,7 @@ public enum CoordinatorAction: Equatable {
 
 public enum CoordinatorEffect: Equatable {
     case requestDeskCheck(DeskCheckPurpose)
+    case playSound(SoundCue)
     case saveLastCapturedSample(DeskPosition)
     case reloadHistory
 }
@@ -77,6 +46,7 @@ public enum CoordinatorEffect: Equatable {
 public final class PomodoroCoordinator {
     public let config: Config
     private let store: SessionStoring
+    private let preferences: PreferencesStoring
     private let engine: PomodoroEngine
     private let clock: Clock
     private let deskCheckGateEnabled: Bool
@@ -89,8 +59,14 @@ public final class PomodoroCoordinator {
     private var lastIdleSeconds: TimeInterval = 0
     private var sleepStart: (date: Date, idle: TimeInterval)?
     private var pendingPreStartExpectedPosition: DeskPosition?
+    private var dismissedHeadsUpEndDate: Date?
+    private var headsUpSoundPlayedEndDate: Date?
+    private var startNagShownAt: Date?
+    private var overtimeUnattended = false
+    private var lastOvertimeActiveDate: Date?
+    private var sleptAcrossCompletion = false
 
-    public private(set) var promptState: PromptState?
+    public private(set) var hudState: HUDState?
     public private(set) var isCheckingDeskPosition = false
 
     public var onStateChanged: (() -> Void)?
@@ -99,6 +75,7 @@ public final class PomodoroCoordinator {
     public init(
         config: Config,
         store: SessionStoring,
+        preferences: PreferencesStoring = InMemoryPreferencesStore(),
         clock: @escaping Clock = Date.init,
         calendar: Calendar = .current,
         deskCheckGateEnabled: Bool = true,
@@ -107,6 +84,7 @@ public final class PomodoroCoordinator {
     ) {
         self.config = config
         self.store = store
+        self.preferences = preferences
         self.clock = clock
         self.deskCheckGateEnabled = deskCheckGateEnabled
         self.isDeskCalibrated = isDeskCalibrated
@@ -120,6 +98,7 @@ public final class PomodoroCoordinator {
     public var currentSession: Session? { engine.currentSession }
     public var sessions: [Session] { store.sessions }
     public var remaining: TimeInterval? { engine.remaining() }
+    public var soundsEnabled: Bool { preferences.soundsEnabled }
 
     public func expectedDeskPosition() -> DeskPosition {
         engine.expectedDeskPosition()
@@ -128,6 +107,7 @@ public final class PomodoroCoordinator {
     public var menuBarState: MenuBarState {
         let currentState = engine.state
         let remainingSecs = engine.remaining()
+        let overtimeSecs = engine.overtime()
         let nextTarget = engine.expectedDeskPosition()
         let currentPos = engine.currentSession?.deskPosition
 
@@ -162,8 +142,9 @@ public final class PomodoroCoordinator {
             breakActionTitle = "Start Break"
             canOverride = true
         case .taskCompletePrompt:
-            title = "🍅 ✓"
-            header = "Pomodoro complete"
+            let formatted = Self.formatOvertime(overtimeSecs ?? 0)
+            title = "🍅 \(formatted)"
+            header = "Pomodoro complete (\(formatted))"
             canStart = true
             canStop = false
             canExtend = true
@@ -181,8 +162,9 @@ public final class PomodoroCoordinator {
             breakActionTitle = "End Break"
             canOverride = false
         case .breakCompletePrompt:
-            title = "☕️ ✓"
-            header = "Break finished — next: \(nextTarget.label)"
+            let formatted = Self.formatOvertime(overtimeSecs ?? 0)
+            title = "☕️ \(formatted)"
+            header = "Break finished (\(formatted)) — next: \(nextTarget.label)"
             canStart = true
             canStop = false
             canExtend = true
@@ -196,6 +178,7 @@ public final class PomodoroCoordinator {
             headerText: header,
             pomodoroState: currentState,
             remainingSeconds: remainingSecs,
+            overtimeSeconds: overtimeSecs,
             currentSessionPosition: currentPos,
             nextExpectedPosition: nextTarget,
             canStart: canStart,
@@ -203,7 +186,8 @@ public final class PomodoroCoordinator {
             canExtend: canExtend,
             canTakeBreak: canTakeBreak,
             breakActionTitle: breakActionTitle,
-            canOverrideSessionPosition: canOverride
+            canOverrideSessionPosition: canOverride,
+            soundsEnabled: preferences.soundsEnabled
         )
     }
 
@@ -212,18 +196,30 @@ public final class PomodoroCoordinator {
         return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
+    public static func formatOvertime(_ interval: TimeInterval) -> String {
+        let total = Int(floor(max(0, interval)))
+        return String(format: "+%02d:%02d", total / 60, total % 60)
+    }
+
     public func tick() {
         engine.tick()
+        updateHUDOnTick()
     }
 
     public func handleActivitySample(idleSeconds: TimeInterval) {
         lastIdleSeconds = idleSeconds
         if case .runningTask = engine.state {
             longestAway = max(longestAway, idleSeconds)
+        } else if engine.state == .taskCompletePrompt {
+            if idleSeconds >= config.overtimeIdleThreshold {
+                overtimeUnattended = true
+            } else if !overtimeUnattended {
+                lastOvertimeActiveDate = clock().addingTimeInterval(-idleSeconds)
+            }
         }
 
         let shouldNag = engine.state == .idle
-            && promptState == nil
+            && hudState == nil
             && !isModalDialogShowing()
             && !isCheckingDeskPosition
         guard shouldNag, clock() >= snoozeUntil else {
@@ -239,8 +235,9 @@ public final class PomodoroCoordinator {
 
         if activeAccumulated >= config.activityWindow {
             activeAccumulated = 0
-            promptState = PromptState(
-                kind: .startNag,
+            startNagShownAt = clock()
+            hudState = makeStartNagHUD(
+                elapsedSeconds: 0,
                 nextExpectedPosition: engine.expectedDeskPosition()
             )
             onStateChanged?()
@@ -250,14 +247,23 @@ public final class PomodoroCoordinator {
     public func handleSleep(idleSeconds: TimeInterval) {
         lastIdleSeconds = idleSeconds
         sleepStart = (clock(), idleSeconds)
+        if engine.state == .taskCompletePrompt {
+            overtimeUnattended = true
+        }
     }
 
     public func handleWake() {
         if let sleep = sleepStart {
             sleepStart = nil
-            if case .runningTask = engine.state {
-                let away = sleep.idle + clock().timeIntervalSince(sleep.date)
+            let now = clock()
+            if case .runningTask(let end) = engine.state {
+                let away = sleep.idle + now.timeIntervalSince(sleep.date)
                 longestAway = max(longestAway, away)
+                if now >= end {
+                    sleptAcrossCompletion = true
+                }
+            } else if engine.state == .taskCompletePrompt {
+                overtimeUnattended = true
             }
         }
         tick()
@@ -283,6 +289,11 @@ public final class PomodoroCoordinator {
             requestStartPomodoro()
         case .primaryHotkey:
             handlePrimaryHotkey()
+        case .secondaryHotkey:
+            handleSecondaryHotkey()
+        case .toggleSounds:
+            preferences.soundsEnabled.toggle()
+            onStateChanged?()
         case .promptPrimary:
             handlePromptPrimary()
         case .promptSecondary:
@@ -318,8 +329,9 @@ public final class PomodoroCoordinator {
             if result.position == expected {
                 engine.startTask(initialPosition: expected)
             } else {
-                promptState = PromptState(
-                    kind: .deskPositionCheck(expected: expected, detected: result.position),
+                hudState = makeDeskPositionCheckHUD(
+                    expected: expected,
+                    detected: result.position,
                     canSaveSample: result.hasCapturedFrame
                 )
                 onStateChanged?()
@@ -334,13 +346,14 @@ public final class PomodoroCoordinator {
         case .sessionComplete(let sessionID):
             guard let detected = result.position else { return }
             engine.setDeskPosition(detected, for: sessionID)
-            if promptState?.kind == .taskDone {
+            if let current = hudState, current.kind == .taskDone {
                 let away = longestAwaySoFar()
-                promptState = PromptState(
-                    kind: .taskDone,
+                hudState = makeTaskDoneHUD(
+                    overtimeSeconds: engine.overtime() ?? 0,
                     awayDuration: away >= config.awayThreshold ? away : nil,
                     completedPosition: detected,
-                    nextExpectedPosition: engine.expectedDeskPosition()
+                    nextExpectedPosition: engine.expectedDeskPosition(),
+                    busyMessage: current.busyMessage
                 )
             }
             onEffect?(.reloadHistory)
@@ -362,16 +375,26 @@ public final class PomodoroCoordinator {
         guard !isCheckingDeskPosition else { return }
         isCheckingDeskPosition = true
         pendingPreStartExpectedPosition = engine.expectedDeskPosition()
-        if promptState != nil {
+        if hudState != nil {
             setPromptBusy("📷 Checking desk position…")
         }
         onEffect?(.requestDeskCheck(.preStartGate))
     }
 
     private func setPromptBusy(_ message: String?) {
-        guard let current = promptState else { return }
-        promptState = PromptState(
+        guard let current = hudState else { return }
+        hudState = HUDState(
             kind: current.kind,
+            stage: current.stage,
+            tone: current.tone,
+            title: current.title,
+            subtitle: current.subtitle,
+            remainingSeconds: current.remainingSeconds,
+            overtimeSeconds: current.overtimeSeconds,
+            nudgePulseCount: current.nudgePulseCount,
+            showsEdgeGlow: current.showsEdgeGlow,
+            actions: current.actions,
+            dismissAction: current.dismissAction,
             awayDuration: current.awayDuration,
             completedPosition: current.completedPosition,
             nextExpectedPosition: current.nextExpectedPosition,
@@ -382,11 +405,11 @@ public final class PomodoroCoordinator {
     }
 
     private func handlePrimaryHotkey() {
-        if case .deskPositionCheck = promptState?.kind {
+        if case .deskPositionCheck = hudState?.kind {
             requestStartPomodoro()
             return
         }
-        if promptState?.isSuggestingSkipBreak == true {
+        if hudState?.isSuggestingSkipBreak == true {
             requestStartPomodoro()
             return
         }
@@ -400,24 +423,48 @@ public final class PomodoroCoordinator {
         }
     }
 
+    private func handleSecondaryHotkey() {
+        switch engine.state {
+        case .runningTask, .onBreak, .taskCompletePrompt, .breakCompletePrompt:
+            engine.extend()
+        case .idle:
+            guard let kind = hudState?.kind else { return }
+            switch kind {
+            case .startNag:
+                snoozeNag()
+                startNagShownAt = nil
+                hudState = nil
+                onStateChanged?()
+            case .deskPositionCheck(let expected, let detected):
+                let actual = detected ?? expected.opposite
+                engine.startTask(initialPosition: actual)
+            default:
+                break
+            }
+        }
+    }
+
     private func handlePromptPrimary() {
-        guard let kind = promptState?.kind else { return }
+        guard let kind = hudState?.kind else { return }
         switch kind {
         case .taskDone:
             engine.startBreak()
         case .breakDone, .startNag, .deskPositionCheck:
             requestStartPomodoro()
+        case .taskHeadsUp, .breakHeadsUp:
+            engine.extend()
         }
     }
 
     private func handlePromptSecondary() {
-        guard let kind = promptState?.kind else { return }
+        guard let kind = hudState?.kind else { return }
         switch kind {
-        case .taskDone, .breakDone:
+        case .taskDone, .breakDone, .taskHeadsUp, .breakHeadsUp:
             engine.extend()
         case .startNag:
             snoozeNag()
-            promptState = nil
+            startNagShownAt = nil
+            hudState = nil
             onStateChanged?()
         case .deskPositionCheck(let expected, let detected):
             let actual = detected ?? expected.opposite
@@ -426,7 +473,7 @@ public final class PomodoroCoordinator {
     }
 
     private func handlePromptDismiss() {
-        guard let kind = promptState?.kind else {
+        guard let kind = hudState?.kind else {
             engine.dismissPrompt()
             return
         }
@@ -435,14 +482,23 @@ public final class PomodoroCoordinator {
             engine.dismissPrompt()
         case .startNag:
             snoozeNag()
-            promptState = nil
+            startNagShownAt = nil
+            hudState = nil
+            onStateChanged?()
+        case .taskHeadsUp, .breakHeadsUp:
+            if case .runningTask(let end) = engine.state {
+                dismissedHeadsUpEndDate = end
+            } else if case .onBreak(let end) = engine.state {
+                dismissedHeadsUpEndDate = end
+            }
+            hudState = nil
             onStateChanged?()
         case .deskPositionCheck:
             if engine.state == .taskCompletePrompt || engine.state == .breakCompletePrompt {
                 engine.dismissPrompt()
             } else {
                 snoozeNag()
-                promptState = nil
+                hudState = nil
                 onStateChanged?()
             }
         }
@@ -489,41 +545,340 @@ public final class PomodoroCoordinator {
             self.onEffect?(.reloadHistory)
             self.onStateChanged?()
         }
+        engine.resolveCompletedFinishDate = { [weak self] scheduledFinish, now in
+            guard let self else { return scheduledFinish }
+            guard !self.overtimeUnattended,
+                  let lastActive = self.lastOvertimeActiveDate,
+                  now.timeIntervalSince(lastActive) < self.config.overtimeIdleThreshold else {
+                return scheduledFinish
+            }
+            return max(scheduledFinish, now)
+        }
     }
 
     private func handleEngineStateChange(_ newState: PomodoroState) {
         switch newState {
         case .taskCompletePrompt:
+            let scheduled = engine.overtimeStartDate ?? clock()
+            let wasUnattended = sleptAcrossCompletion
+                || sleepStart != nil
+                || lastIdleSeconds >= config.overtimeIdleThreshold
+            sleptAcrossCompletion = false
+            overtimeUnattended = wasUnattended
+            lastOvertimeActiveDate = wasUnattended ? nil : scheduled
+
             let away = longestAwaySoFar()
-            promptState = PromptState(
-                kind: .taskDone,
+            hudState = makeTaskDoneHUD(
+                overtimeSeconds: engine.overtime() ?? 0,
                 awayDuration: away >= config.awayThreshold ? away : nil,
                 completedPosition: engine.currentSession?.deskPosition,
                 nextExpectedPosition: engine.expectedDeskPosition()
             )
             onEffect?(.reloadHistory)
+            emitSoundIfEnabled(.taskComplete)
             onStateChanged?()
             if let sessionID = engine.currentSession?.id, isDeskCalibrated() {
                 onEffect?(.requestDeskCheck(.sessionComplete(sessionID)))
             }
             return
         case .breakCompletePrompt:
-            promptState = PromptState(
-                kind: .breakDone,
+            overtimeUnattended = false
+            lastOvertimeActiveDate = nil
+            hudState = makeBreakDoneHUD(
+                overtimeSeconds: engine.overtime() ?? 0,
                 nextExpectedPosition: engine.expectedDeskPosition()
             )
+            emitSoundIfEnabled(.breakComplete)
         case .runningTask, .onBreak:
-            promptState = nil
+            hudState = nil
+            startNagShownAt = nil
+            dismissedHeadsUpEndDate = nil
+            headsUpSoundPlayedEndDate = nil
+            overtimeUnattended = false
+            lastOvertimeActiveDate = nil
+            sleptAcrossCompletion = false
             activeAccumulated = 0
         case .idle:
-            if promptState?.kind != .startNag,
-               case .deskPositionCheck = promptState?.kind {
+            overtimeUnattended = false
+            lastOvertimeActiveDate = nil
+            sleptAcrossCompletion = false
+            if hudState?.kind != .startNag,
+               case .deskPositionCheck = hudState?.kind {
                 // Keep deskPositionCheck open while idle.
-            } else if promptState?.kind != .startNag {
-                promptState = nil
+            } else if hudState?.kind != .startNag {
+                hudState = nil
             }
         }
         onEffect?(.reloadHistory)
         onStateChanged?()
+    }
+
+    // MARK: - Heads-Up, Overtime & HUD Builders
+
+    private func updateHUDOnTick() {
+        switch engine.state {
+        case .runningTask, .onBreak:
+            updateHeadsUpIfNeeded()
+        case .taskCompletePrompt:
+            if let current = hudState, current.kind == .taskDone {
+                let overtime = engine.overtime() ?? 0
+                let updated = makeTaskDoneHUD(
+                    overtimeSeconds: overtime,
+                    awayDuration: current.awayDuration,
+                    completedPosition: current.completedPosition,
+                    nextExpectedPosition: current.nextExpectedPosition ?? engine.expectedDeskPosition(),
+                    busyMessage: current.busyMessage
+                )
+                if hudState != updated {
+                    hudState = updated
+                    onStateChanged?()
+                }
+            }
+        case .breakCompletePrompt:
+            if let current = hudState, current.kind == .breakDone {
+                let overtime = engine.overtime() ?? 0
+                let updated = makeBreakDoneHUD(
+                    overtimeSeconds: overtime,
+                    nextExpectedPosition: current.nextExpectedPosition ?? engine.expectedDeskPosition(),
+                    busyMessage: current.busyMessage
+                )
+                if hudState != updated {
+                    hudState = updated
+                    onStateChanged?()
+                }
+            }
+        case .idle:
+            if let current = hudState, current.kind == .startNag, let shownAt = startNagShownAt {
+                let elapsed = max(0, clock().timeIntervalSince(shownAt))
+                let updated = makeStartNagHUD(
+                    elapsedSeconds: elapsed,
+                    nextExpectedPosition: current.nextExpectedPosition ?? engine.expectedDeskPosition(),
+                    busyMessage: current.busyMessage
+                )
+                if hudState != updated {
+                    hudState = updated
+                    onStateChanged?()
+                }
+            }
+        }
+    }
+
+    private func escalationMetrics(for elapsed: TimeInterval) -> (stage: EscalationStage, nudgePulseCount: Int, showsEdgeGlow: Bool) {
+        let clamped = max(0, elapsed)
+        let stage: EscalationStage
+        if clamped >= config.stage3EscalationSeconds {
+            stage = .stage3
+        } else if clamped >= config.stage2EscalationSeconds {
+            stage = .stage2
+        } else {
+            stage = .stage1
+        }
+        let nudgePulseCount: Int
+        if clamped >= config.stage2EscalationSeconds {
+            let interval = max(1, config.nudgePulseInterval)
+            nudgePulseCount = 1 + Int((clamped - config.stage2EscalationSeconds) / interval)
+        } else {
+            nudgePulseCount = 0
+        }
+        return (stage, nudgePulseCount, stage == .stage3)
+    }
+
+    private func emitSoundIfEnabled(_ cue: SoundCue) {
+        guard preferences.soundsEnabled else { return }
+        onEffect?(.playSound(cue))
+    }
+
+    private func updateHeadsUpIfNeeded() {
+        guard config.headsUpSeconds > 0 else { return }
+        switch engine.state {
+        case .runningTask(let end):
+            guard dismissedHeadsUpEndDate != end else { return }
+            let remaining = end.timeIntervalSince(clock())
+            if remaining > 0 && remaining <= config.headsUpSeconds {
+                let updated = makeHeadsUpHUD(kind: .taskHeadsUp, remainingSeconds: remaining)
+                if headsUpSoundPlayedEndDate != end {
+                    headsUpSoundPlayedEndDate = end
+                    emitSoundIfEnabled(.headsUp)
+                }
+                if hudState != updated {
+                    hudState = updated
+                    onStateChanged?()
+                }
+            } else if hudState?.kind == .taskHeadsUp {
+                hudState = nil
+                onStateChanged?()
+            }
+        case .onBreak(let end):
+            guard dismissedHeadsUpEndDate != end else { return }
+            let remaining = end.timeIntervalSince(clock())
+            if remaining > 0 && remaining <= config.headsUpSeconds {
+                let updated = makeHeadsUpHUD(kind: .breakHeadsUp, remainingSeconds: remaining)
+                if headsUpSoundPlayedEndDate != end {
+                    headsUpSoundPlayedEndDate = end
+                    emitSoundIfEnabled(.headsUp)
+                }
+                if hudState != updated {
+                    hudState = updated
+                    onStateChanged?()
+                }
+            } else if hudState?.kind == .breakHeadsUp {
+                hudState = nil
+                onStateChanged?()
+            }
+        default:
+            break
+        }
+    }
+
+    private func makeHeadsUpHUD(kind: HUDKind, remainingSeconds: TimeInterval) -> HUDState {
+        let formatted = Self.formatDuration(remainingSeconds)
+        let title = (kind == .taskHeadsUp)
+            ? "Focus ending in \(formatted)"
+            : "Break ending in \(formatted)"
+        return HUDState(
+            kind: kind,
+            stage: .stage1,
+            tone: .accent,
+            title: title,
+            subtitle: nil,
+            remainingSeconds: remainingSeconds,
+            overtimeSeconds: nil,
+            nudgePulseCount: 0,
+            showsEdgeGlow: false,
+            actions: [
+                HUDActionButton(title: "+\(config.extendShortLabel)", role: .secondary, action: .extend)
+            ],
+            dismissAction: .promptDismiss
+        )
+    }
+
+    private func makeTaskDoneHUD(
+        overtimeSeconds: TimeInterval = 0,
+        awayDuration: TimeInterval?,
+        completedPosition: DeskPosition?,
+        nextExpectedPosition: DeskPosition,
+        busyMessage: String? = nil
+    ) -> HUDState {
+        let suggestingSkip = awayDuration != nil
+        var actions: [HUDActionButton] = []
+        if suggestingSkip {
+            actions.append(HUDActionButton(title: "Skip Break", role: .primary, action: .skipBreak))
+            actions.append(HUDActionButton(title: "Break (\(Config.compactDurationLabel(config.breakDuration)))", role: .secondary, action: .promptPrimary))
+        } else {
+            actions.append(HUDActionButton(title: "Break (\(Config.compactDurationLabel(config.breakDuration)))", role: .primary, action: .promptPrimary))
+            actions.append(HUDActionButton(title: "+\(config.extendShortLabel)", role: .secondary, action: .promptSecondary))
+            actions.append(HUDActionButton(title: "Skip Break", role: .subtle, action: .skipBreak))
+        }
+        let subtitle: String
+        if let away = awayDuration {
+            let mins = Int(away) / 60
+            subtitle = "Away \(mins)m during session — ready for \(nextExpectedPosition.label)"
+        } else {
+            var parts: [String] = []
+            if let completed = completedPosition {
+                parts.append("Completed \(completed.label)")
+            }
+            parts.append("Next: \(nextExpectedPosition.label)")
+            subtitle = parts.joined(separator: " · ")
+        }
+        let metrics = escalationMetrics(for: overtimeSeconds)
+        return HUDState(
+            kind: .taskDone,
+            stage: metrics.stage,
+            tone: .accent,
+            title: "Pomodoro complete",
+            subtitle: subtitle,
+            overtimeSeconds: overtimeSeconds,
+            nudgePulseCount: metrics.nudgePulseCount,
+            showsEdgeGlow: metrics.showsEdgeGlow,
+            actions: actions,
+            dismissAction: .promptDismiss,
+            awayDuration: awayDuration,
+            completedPosition: completedPosition,
+            nextExpectedPosition: nextExpectedPosition,
+            busyMessage: busyMessage
+        )
+    }
+
+    private func makeBreakDoneHUD(
+        overtimeSeconds: TimeInterval = 0,
+        nextExpectedPosition: DeskPosition,
+        busyMessage: String? = nil
+    ) -> HUDState {
+        let metrics = escalationMetrics(for: overtimeSeconds)
+        return HUDState(
+            kind: .breakDone,
+            stage: metrics.stage,
+            tone: .accent,
+            title: "Break over",
+            subtitle: "Next target: \(nextExpectedPosition.label)",
+            overtimeSeconds: overtimeSeconds,
+            nudgePulseCount: metrics.nudgePulseCount,
+            showsEdgeGlow: metrics.showsEdgeGlow,
+            actions: [
+                HUDActionButton(title: "Start Pomodoro", role: .primary, action: .promptPrimary),
+                HUDActionButton(title: "+\(config.extendShortLabel)", role: .secondary, action: .promptSecondary),
+            ],
+            dismissAction: .promptDismiss,
+            nextExpectedPosition: nextExpectedPosition,
+            busyMessage: busyMessage
+        )
+    }
+
+    private func makeStartNagHUD(
+        elapsedSeconds: TimeInterval = 0,
+        nextExpectedPosition: DeskPosition,
+        busyMessage: String? = nil
+    ) -> HUDState {
+        let metrics = escalationMetrics(for: elapsedSeconds)
+        return HUDState(
+            kind: .startNag,
+            stage: metrics.stage,
+            tone: .accent,
+            title: "No pomodoro running",
+            subtitle: "Suggested: \(nextExpectedPosition.label)",
+            overtimeSeconds: elapsedSeconds,
+            nudgePulseCount: metrics.nudgePulseCount,
+            showsEdgeGlow: metrics.showsEdgeGlow,
+            actions: [
+                HUDActionButton(title: "Start Focus", role: .primary, action: .promptPrimary),
+                HUDActionButton(title: "Snooze \(Config.compactDurationLabel(config.snoozeDuration))", role: .secondary, action: .promptSecondary),
+            ],
+            dismissAction: .promptDismiss,
+            nextExpectedPosition: nextExpectedPosition,
+            busyMessage: busyMessage
+        )
+    }
+
+    private func makeDeskPositionCheckHUD(
+        expected: DeskPosition,
+        detected: DeskPosition?,
+        canSaveSample: Bool
+    ) -> HUDState {
+        let actual = detected ?? expected.opposite
+        var actions: [HUDActionButton] = [
+            HUDActionButton(title: "I'm \(expected.shortTitle) — Re-check", role: .primary, action: .promptPrimary),
+            HUDActionButton(title: "Start Anyway (\(actual.shortTitle))", role: .secondary, action: .promptSecondary),
+        ]
+        if canSaveSample {
+            actions.append(HUDActionButton(title: "Save \(expected.shortTitle) Sample", role: .subtle, action: .saveSampleAndStart(expected)))
+        }
+        let subtitle: String
+        if let detected {
+            subtitle = "Detected \(detected.label); expected \(expected.label)"
+        } else {
+            subtitle = "Couldn't confirm \(expected.label)"
+        }
+        return HUDState(
+            kind: .deskPositionCheck(expected: expected, detected: detected),
+            stage: .stage1,
+            tone: .accent,
+            title: "Time to \(expected == .standing ? "stand" : "sit")",
+            subtitle: subtitle,
+            actions: actions,
+            dismissAction: .promptDismiss,
+            nextExpectedPosition: expected,
+            canSaveSample: canSaveSample
+        )
     }
 }

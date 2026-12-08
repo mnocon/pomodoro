@@ -13,6 +13,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let stopItem = NSMenuItem()
     private let extendItem = NSMenuItem()
     private let breakItem = NSMenuItem()
+    private let soundsItem = NSMenuItem()
     private let loginItem = NSMenuItem()
     private let deskPositionItem = NSMenuItem()
 
@@ -76,6 +77,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         extendItem.title = "Extend +\(config.extendLabel)"
         extendItem.target = self
         extendItem.action = #selector(extendCurrent)
+        extendItem.keyEquivalent = "s"
+        extendItem.keyEquivalentModifierMask = [.control, .option, .command]
         menu.addItem(extendItem)
 
         breakItem.target = self
@@ -94,6 +97,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(summaryItem)
 
         menu.addItem(.separator())
+
+        soundsItem.title = "Sounds"
+        soundsItem.target = self
+        soundsItem.action = #selector(toggleSounds)
+        menu.addItem(soundsItem)
 
         loginItem.title = "Start at Login"
         loginItem.target = self
@@ -178,6 +186,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         markSittingItem.isEnabled = currentState.canOverrideSessionPosition
         markStandingItem.isEnabled = currentState.canOverrideSessionPosition
 
+        soundsItem.state = currentState.soundsEnabled ? .on : .off
+
         // Refresh on every open: the user can also toggle it in System Settings.
         loginItem.isEnabled = LoginItemManager.isAvailable
         loginItem.state = LoginItemManager.isEnabled ? .on : .off
@@ -214,6 +224,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func markCurrentStanding() { onAction?(.overrideCurrentSessionPosition(.standing)) }
     @objc private func openSamplesFolder() { onOpenSamplesFolder?() }
 
+    @objc private func toggleSounds() { onAction?(.toggleSounds) }
     @objc private func toggleLoginItem() { try? LoginItemManager.setEnabled(!LoginItemManager.isEnabled) }
     @objc private func quit() { NSApp.terminate(nil) }
 }

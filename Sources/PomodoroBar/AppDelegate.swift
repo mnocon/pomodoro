@@ -4,10 +4,12 @@ import PomodoroCore
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var config: Config!
     private var store: JSONSessionStore!
+    private var preferences: UserDefaultsPreferencesStore!
     private var coordinator: PomodoroCoordinator!
     private var statusBar: StatusBarController!
     private var hotkey: HotkeyManager!
-    private var prompts: FullscreenPromptController!
+    private var hud: FloatingHUDController!
+    private var soundPlayer: SoundPlayer!
     private var activity: ActivityMonitor!
     private var summary: SummaryWindowController!
     private var dialogs: SessionDialogController!
@@ -19,19 +21,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         config = Config.load()
         store = JSONSessionStore()
+        preferences = UserDefaultsPreferencesStore()
         dialogs = SessionDialogController()
         deskDetector = DeskPositionDetector()
+        soundPlayer = SoundPlayer()
 
         coordinator = PomodoroCoordinator(
             config: config,
             store: store,
+            preferences: preferences,
             deskCheckGateEnabled: true,
             isDeskCalibrated: { [weak self] in self?.deskDetector.isCalibrated ?? false },
             isModalDialogShowing: { [weak self] in self?.dialogs.isShowing ?? false }
         )
 
         statusBar = StatusBarController(initialState: coordinator.menuBarState, config: config)
-        prompts = FullscreenPromptController(config: config)
+        hud = FloatingHUDController(config: config)
         summary = SummaryWindowController()
         summary.dayStartHour = config.dayStartHour
         hotkey = HotkeyManager()
@@ -61,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.onStateChanged = { [weak self] in
             guard let self else { return }
             self.statusBar.render(self.coordinator.menuBarState)
-            self.prompts.render(self.coordinator.promptState)
+            self.hud.render(self.coordinator.hudState)
         }
 
         coordinator.onEffect = { [weak self] effect in
@@ -91,8 +96,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.open(self.deskDetector.samplesDirectoryURL)
         }
 
-        hotkey.onHotkey = { [weak self] in
+        hotkey.onPrimaryHotkey = { [weak self] in
             self?.coordinator.handleAction(.primaryHotkey)
+        }
+        hotkey.onSecondaryHotkey = { [weak self] in
+            self?.coordinator.handleAction(.secondaryHotkey)
         }
 
         summary.allSessions = { [weak self] in
@@ -112,20 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.coordinator.handleWake()
         }
 
-        prompts.onPrimary = { [weak self] _ in
-            self?.coordinator.handleAction(.promptPrimary)
-        }
-        prompts.onSecondary = { [weak self] _ in
-            self?.coordinator.handleAction(.promptSecondary)
-        }
-        prompts.onSkipBreak = { [weak self] in
-            self?.coordinator.handleAction(.skipBreak)
-        }
-        prompts.onSaveSampleAndStart = { [weak self] position in
-            self?.coordinator.handleAction(.saveSampleAndStart(position))
-        }
-        prompts.onDismiss = { [weak self] _ in
-            self?.coordinator.handleAction(.promptDismiss)
+        hud.onAction = { [weak self] action in
+            self?.coordinator.handleAction(action)
         }
     }
 
@@ -153,6 +149,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let jpeg = lastCapturedJPEG {
                 _ = deskDetector.saveSample(jpegData: jpeg, as: position)
             }
+
+        case .playSound(let cue):
+            soundPlayer.play(cue)
 
         case .reloadHistory:
             summary.reloadIfVisible()
