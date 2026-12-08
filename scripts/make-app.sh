@@ -35,6 +35,17 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>NSCameraUsageDescription</key><string>PomodoroBar takes a brief snapshot to detect whether your desk is in the sitting or standing position.</string>
     <key>NSCalendarsFullAccessUsageDescription</key><string>PomodoroBar reads your calendar meetings so it can silence nudges during calls and pace focus sessions around your schedule.</string>
     <key>NSCalendarsUsageDescription</key><string>PomodoroBar reads your calendar meetings so it can silence nudges during calls and pace focus sessions around your schedule.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleURLName</key><string>dev.marek.pomodorobar</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>pomodorobar</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

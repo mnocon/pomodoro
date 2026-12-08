@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var tickTimer: Timer?
 
     private var lastCapturedJPEG: Data?
+    private var pendingURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         config = Config.load()
@@ -47,6 +48,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startTickTimer()
         activity.start()
         calendarMonitor.start()
+        flushPendingURLs()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let coordinator else {
+            pendingURLs.append(contentsOf: urls)
+            return
+        }
+        for url in urls {
+            _ = coordinator.handleURL(url)
+        }
+    }
+
+    private func flushPendingURLs() {
+        guard !pendingURLs.isEmpty else { return }
+        let urls = pendingURLs
+        pendingURLs.removeAll()
+        for url in urls {
+            _ = coordinator.handleURL(url)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -642,6 +642,26 @@ public final class PomodoroCoordinator {
         tick()
     }
 
+    @discardableResult
+    public func handleURL(_ url: URL) -> Bool {
+        guard let command = URLCommand(url: url) else {
+            return false
+        }
+        switch command {
+        case .endMeeting:
+            handleAction(.endMeetingEarly)
+        case .start:
+            handleAction(.requestStartPomodoro)
+        case .startBreak(let long):
+            handleAction(long ? .startLongBreak : .startBreak)
+        case .pause(let minutes):
+            handleAction(.pause(.minutes(minutes)))
+        case .resume:
+            handleAction(.resume)
+        }
+        return true
+    }
+
     public func handleAction(_ action: CoordinatorAction) {
         switch action {
         case .startPomodoro(let initialPosition):
@@ -1018,7 +1038,7 @@ public final class PomodoroCoordinator {
         let until: Date
         switch preset {
         case .minutes(let minutes):
-            until = now.addingTimeInterval(TimeInterval(max(1, minutes) * 60))
+            until = now.addingTimeInterval(TimeInterval(max(1, minutes)) * 60)
         case .restOfToday:
             until = calendar.nextLogicalDayStart(after: now, dayStartHour: config.dayStartHour)
         case .until(let target):
