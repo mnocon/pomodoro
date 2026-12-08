@@ -324,75 +324,91 @@ struct PomodoroCoordinatorTests {
         #expect(coordinator.state == .runningTask(endDate: makeDate(hour: 9, minute: 51)))
     }
 
-    @Test("Desk position gate prompts on mismatch, allows override/sample save, and updates at midpoint & completion")
-    func deskPositionGateAndMidpointAndCompletionChecks() {
+    @Test("Starting a pomodoro runs immediately while background desk check nudges non-blockingly on mismatch")
+    func nonBlockingStartAndBackgroundMismatchNudgeWithRecheckAndSampleSave() throws {
         let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
         let coordinator = PomodoroCoordinator(
             config: Config(taskDuration: 20 * 60, breakDuration: 5 * 60),
             store: InMemorySessionStore(),
             clock: { clock.now },
             calendar: makeCalendar(),
-            deskCheckGateEnabled: true,
             isDeskCalibrated: { true }
         )
 
         var effects: [CoordinatorEffect] = []
         coordinator.onEffect = { effects.append($0) }
 
-        // Request start -> emits pre-start gate check.
+        // Request start -> timer starts IMMEDIATELY without blocking on webcam capture.
         coordinator.handleAction(.requestStartPomodoro)
-        #expect(coordinator.isCheckingDeskPosition == true)
-        #expect(effects.contains(.requestDeskCheck(.preStartGate)))
-
-        // Camera reports standing when expected is sitting -> shows mismatch prompt.
-        coordinator.handleDeskDetectionResult(
-            DeskDetectionOutcome(position: .standing, isCalibrated: true, hasCapturedFrame: true, purpose: .preStartGate)
-        )
-        #expect(coordinator.isCheckingDeskPosition == false)
-        #expect(coordinator.state == .idle)
-        #expect(coordinator.hudState?.kind == .deskPositionCheck(expected: .sitting, detected: .standing))
-        #expect(coordinator.hudState?.canSaveSample == true)
-
-        // User saves sample as sitting and starts -> emits save effect and starts task as sitting.
-        effects.removeAll()
-        coordinator.handleAction(.saveSampleAndStart(.sitting))
-        #expect(effects.contains(.saveLastCapturedSample(.sitting)))
         #expect(coordinator.state == .runningTask(endDate: makeDate(hour: 9, minute: 20)))
-        #expect(coordinator.currentSession?.deskPosition == .sitting)
-        let sessionID = coordinator.currentSession!.id
+        #expect(coordinator.hudState == nil)
+        let sessionID = try #require(coordinator.currentSession?.id)
+        #expect(effects.contains(.requestDeskCheck(.sessionStart(sessionID))))
 
-        // Halfway through (10m) -> midpoint desk check effect emitted.
+        // Background camera detects standing when suggested is sitting -> non-blocking HUD pill while timer keeps running.
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(
+                position: .standing,
+                isCalibrated: true,
+                hasCapturedFrame: true,
+                purpose: .sessionStart(sessionID)
+            )
+        )
+        #expect(coordinator.state == .runningTask(endDate: makeDate(hour: 9, minute: 20)))
+        #expect(coordinator.currentSession?.deskPosition == .standing)
+        #expect(coordinator.hudState?.kind == .deskPositionCheck(expected: .sitting, detected: .standing))
+        #expect(coordinator.hudState?.stage == .stage1)
+        #expect(coordinator.hudState?.showsEdgeGlow == false)
+        #expect(coordinator.hudState?.canSaveSample == true)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .recheckDeskPosition }) == true)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.title == "Stay Standing" && $0.action == .stayInCurrentPosture }) == true)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .saveDeskSample(.sitting) }) == true)
+
+        // User adjusts posture and clicks Re-check -> emits .recheck(sessionID), timer keeps running.
         effects.removeAll()
-        clock.advance(by: 10 * 60)
+        clock.advance(by: 30)
+        coordinator.handleAction(.recheckDeskPosition)
+        #expect(coordinator.state == .runningTask(endDate: makeDate(hour: 9, minute: 20)))
+        #expect(effects.contains(.requestDeskCheck(.recheck(sessionID))))
+        #expect(coordinator.hudState?.busyMessage != nil)
+
+        // Re-check confirms sitting -> pill dismisses and session position updates to sitting.
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(
+                position: .sitting,
+                isCalibrated: true,
+                hasCapturedFrame: true,
+                purpose: .recheck(sessionID)
+            )
+        )
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.currentSession?.deskPosition == .sitting)
+
+        // Halfway through (10m) -> midpoint check fires; if mismatched, user can save sample while timer keeps running.
+        effects.removeAll()
+        clock.advance(by: 9 * 60 + 30)
         coordinator.tick()
         #expect(effects.contains(.requestDeskCheck(.midpoint(sessionID))))
 
-        // Midpoint camera detects standing -> session position updated.
         coordinator.handleDeskDetectionResult(
-            DeskDetectionOutcome(position: .standing, isCalibrated: true, hasCapturedFrame: true, purpose: .midpoint(sessionID))
+            DeskDetectionOutcome(
+                position: .standing,
+                isCalibrated: true,
+                hasCapturedFrame: true,
+                purpose: .midpoint(sessionID)
+            )
         )
-        #expect(coordinator.currentSession?.deskPosition == .standing)
+        #expect(coordinator.hudState?.kind == .deskPositionCheck(expected: .sitting, detected: .standing))
 
-        // Manual override back to sitting.
-        coordinator.handleAction(.overrideCurrentSessionPosition(.sitting))
-        #expect(coordinator.currentSession?.deskPosition == .sitting)
-
-        // Complete task at 20m -> emits completion desk check; result updates hudState.
         effects.removeAll()
-        clock.advance(by: 10 * 60)
-        coordinator.tick()
-        #expect(coordinator.state == .taskCompletePrompt)
-        #expect(effects.contains(.requestDeskCheck(.sessionComplete(sessionID))))
-
-        coordinator.handleDeskDetectionResult(
-            DeskDetectionOutcome(position: .standing, isCalibrated: true, hasCapturedFrame: true, purpose: .sessionComplete(sessionID))
-        )
-        #expect(coordinator.currentSession?.deskPosition == .standing)
-        #expect(coordinator.hudState?.completedPosition == .standing)
-        #expect(coordinator.hudState?.nextExpectedPosition == .sitting)
+        coordinator.handleAction(.saveDeskSample(.sitting))
+        #expect(effects.contains(.saveLastCapturedSample(.sitting)))
+        #expect(coordinator.state == .runningTask(endDate: makeDate(hour: 9, minute: 20)))
+        #expect(coordinator.currentSession?.deskPosition == .sitting)
+        #expect(coordinator.hudState == nil)
     }
 
-    @Test("Uncalibrated desk check does not block starting a pomodoro")
+    @Test("Uncalibrated desk check starts immediately without emitting camera requests")
     func uncalibratedDeskCheckStartsWithoutBlocking() {
         let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
         let coordinator = PomodoroCoordinator(
@@ -400,16 +416,17 @@ struct PomodoroCoordinatorTests {
             store: InMemorySessionStore(),
             clock: { clock.now },
             calendar: makeCalendar(),
-            deskCheckGateEnabled: true,
             isDeskCalibrated: { false }
         )
 
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
         coordinator.handleAction(.requestStartPomodoro)
-        coordinator.handleDeskDetectionResult(
-            DeskDetectionOutcome(position: nil, isCalibrated: false, hasCapturedFrame: false, purpose: .preStartGate)
-        )
         #expect(coordinator.state == .runningTask(endDate: makeDate(hour: 9, minute: 25)))
         #expect(coordinator.currentSession?.deskPosition == nil)
+        #expect(coordinator.hudState == nil)
+        #expect(effects.contains(where: { if case .requestDeskCheck = $0 { return true }; return false }) == false)
     }
 
     @Test("2-minute heads-up pill appears before pomodoro and break end, offers +5m, and re-arms after extend")
@@ -1154,5 +1171,426 @@ struct PomodoroCoordinatorTests {
         coordinator.tick()
         #expect(coordinator.hudState?.kind == .taskDone)
         #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == false)
+    }
+
+    @Test("Clicking Stay Sitting silences posture nudging for the rest of the current session including midpoint re-nags")
+    func staySittingSilencesPostureNudgingAndSuppressesMidpointRenags() throws {
+        let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
+        let priorSitting = Session(
+            start: makeDate(hour: 8, minute: 0),
+            end: makeDate(hour: 8, minute: 25),
+            completed: true,
+            deskPosition: .sitting
+        )
+        let coordinator = PomodoroCoordinator(
+            config: Config(taskDuration: 20 * 60, breakDuration: 5 * 60),
+            store: InMemorySessionStore(sessions: [priorSitting]),
+            clock: { clock.now },
+            calendar: makeCalendar(),
+            isDeskCalibrated: { true }
+        )
+
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        // Start session -> suggested is standing (after 1 prior sitting session).
+        coordinator.handleAction(.requestStartPomodoro)
+        let sessionID = try #require(coordinator.currentSession?.id)
+
+        // Background check finds user sitting -> mismatch pill appears with "Stay Sitting".
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(
+                position: .sitting,
+                isCalibrated: true,
+                hasCapturedFrame: true,
+                purpose: .sessionStart(sessionID)
+            )
+        )
+        #expect(coordinator.hudState?.kind == .deskPositionCheck(expected: .standing, detected: .sitting))
+        #expect(coordinator.hudState?.actions.contains(where: { $0.title == "Stay Sitting" && $0.action == .stayInCurrentPosture }) == true)
+
+        // Click Stay Sitting -> pill dismisses, timer keeps running, position remains sitting.
+        coordinator.handleAction(.stayInCurrentPosture)
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.state == .runningTask(endDate: makeDate(hour: 9, minute: 20)))
+        #expect(coordinator.currentSession?.deskPosition == .sitting)
+
+        // Advance to midpoint (10m) -> midpoint desk check is suppressed (no midpoint re-nag).
+        effects.removeAll()
+        clock.advance(by: 10 * 60)
+        coordinator.tick()
+        #expect(effects.contains(.requestDeskCheck(.midpoint(sessionID))) == false)
+        #expect(coordinator.hudState == nil)
+
+        // Even if an in-flight midpoint detection arrives while silenced, no posture nudge pill appears.
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(
+                position: .sitting,
+                isCalibrated: true,
+                hasCapturedFrame: true,
+                purpose: .midpoint(sessionID)
+            )
+        )
+        #expect(coordinator.hudState == nil)
+
+        // Next session starts fresh: silencing does not leak into the following session.
+        clock.advance(by: 10 * 60)
+        coordinator.tick()
+        coordinator.handleAction(.skipBreak)
+        let nextSessionID = try #require(coordinator.currentSession?.id)
+        #expect(nextSessionID != sessionID)
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(
+                position: .sitting,
+                isCalibrated: true,
+                hasCapturedFrame: true,
+                purpose: .sessionStart(nextSessionID)
+            )
+        )
+        #expect(coordinator.hudState?.kind == .deskPositionCheck(expected: .standing, detected: .sitting))
+    }
+
+    @Test("Soft streak escalates from gentle after 1 sitting session to firm after 2+, resets on standing or meeting credit and next logical day")
+    func softStreakEscalationAndMeetingStandingCreditAndLogicalDayReset() throws {
+        let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
+        let store = InMemorySessionStore()
+        let coordinator = PomodoroCoordinator(
+            config: Config(taskDuration: 25 * 60, breakDuration: 5 * 60),
+            store: store,
+            clock: { clock.now },
+            calendar: makeCalendar(),
+            isDeskCalibrated: { true }
+        )
+
+        // Start of logical day: suggests sitting gently.
+        #expect(coordinator.postureSuggestion() == PostureSuggestion(position: .sitting, strength: .gentle, consecutiveSittingCount: 0))
+
+        // Complete 1 sitting session -> gentle standing suggestion (Stage 1).
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        coordinator.handleAction(.stop) // seals completed session #1
+
+        #expect(coordinator.postureSuggestion() == PostureSuggestion(position: .standing, strength: .gentle, consecutiveSittingCount: 1))
+
+        // Start session #2, detect sitting -> gentle Stage 1 nudge.
+        clock.advance(by: 5 * 60)
+        coordinator.handleAction(.requestStartPomodoro)
+        let s2ID = try #require(coordinator.currentSession?.id)
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(position: .sitting, isCalibrated: true, hasCapturedFrame: true, purpose: .sessionStart(s2ID))
+        )
+        #expect(coordinator.hudState?.kind == .deskPositionCheck(expected: .standing, detected: .sitting))
+        #expect(coordinator.hudState?.postureNudgeStrength == .gentle)
+        #expect(coordinator.hudState?.stage == .stage1)
+        #expect(coordinator.hudState?.showsEdgeGlow == false)
+
+        // User chooses Stay Sitting and completes session #2 (now 2 consecutive sitting sessions!).
+        coordinator.handleAction(.stayInCurrentPosture)
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        coordinator.handleAction(.stop)
+
+        #expect(coordinator.postureSuggestion() == PostureSuggestion(position: .standing, strength: .firm, consecutiveSittingCount: 2))
+
+        // Start session #3, detect sitting -> firmer standing nudge (Stage 2 card, still non-blocking, no edge glow).
+        clock.advance(by: 5 * 60)
+        coordinator.handleAction(.requestStartPomodoro)
+        let s3ID = try #require(coordinator.currentSession?.id)
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(position: .sitting, isCalibrated: true, hasCapturedFrame: true, purpose: .sessionStart(s3ID))
+        )
+        #expect(coordinator.hudState?.kind == .deskPositionCheck(expected: .standing, detected: .sitting))
+        #expect(coordinator.hudState?.postureNudgeStrength == .firm)
+        #expect(coordinator.hudState?.stage == .stage2)
+        #expect(coordinator.hudState?.showsEdgeGlow == false)
+        #expect(coordinator.hudState?.title.contains("2") == true)
+
+        // Abandon session #3 (doesn't count as completed), then credit standing during a meeting (for #8).
+        coordinator.handleAction(.stop)
+        clock.advance(by: 15 * 60)
+        coordinator.recordMeetingPosture(.standing)
+
+        // Crediting a standing meeting resets the sitting streak and flips next suggestion to sitting!
+        #expect(coordinator.postureSuggestion() == PostureSuggestion(position: .sitting, strength: .gentle, consecutiveSittingCount: 0))
+        #expect(coordinator.expectedDeskPosition() == .sitting)
+
+        // Next session sitting matches suggestion -> no posture nudge!
+        clock.advance(by: 5 * 60)
+        coordinator.handleAction(.requestStartPomodoro)
+        let s4ID = try #require(coordinator.currentSession?.id)
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(position: .sitting, isCalibrated: true, hasCapturedFrame: true, purpose: .sessionStart(s4ID))
+        )
+        #expect(coordinator.hudState == nil)
+
+        // Finish 2 sitting sessions late in the day, then cross 06:00 next logical day -> streak resets.
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        coordinator.handleAction(.stop)
+
+        clock.now = makeDate(day: 11, hour: 5, minute: 30) // still logical May 10
+        #expect(coordinator.postureSuggestion().consecutiveSittingCount == 1)
+
+        clock.now = makeDate(day: 11, hour: 6, minute: 0) // new logical day May 11
+        #expect(coordinator.postureSuggestion() == PostureSuggestion(position: .sitting, strength: .gentle, consecutiveSittingCount: 0))
+    }
+
+    @Test("Unrecognized webcam views skip silently and Pause Desk Checks Today suppresses checks until 06:00 next logical day")
+    func nilDetectionSkipsSilentlyAndPauseDeskChecksTodaySuppressesUntilNextLogicalDay() throws {
+        let suiteName = "dev.marek.pomodorobar.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let clock = VirtualClock(start: makeDate(day: 10, hour: 10, minute: 0))
+        let coordinator = PomodoroCoordinator(
+            config: Config(taskDuration: 20 * 60, breakDuration: 5 * 60),
+            store: InMemorySessionStore(),
+            preferences: UserDefaultsPreferencesStore(defaults: defaults),
+            clock: { clock.now },
+            calendar: makeCalendar(),
+            isDeskCalibrated: { true }
+        )
+
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        // Start session -> nil detection at start and midpoint silently skips without showing any HUD.
+        coordinator.handleAction(.requestStartPomodoro)
+        let s1ID = try #require(coordinator.currentSession?.id)
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(position: nil, isCalibrated: true, hasCapturedFrame: true, purpose: .sessionStart(s1ID))
+        )
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.state == .runningTask(endDate: makeDate(day: 10, hour: 10, minute: 20)))
+        #expect(coordinator.currentSession?.deskPosition == nil)
+
+        clock.advance(by: 10 * 60)
+        coordinator.tick()
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(position: nil, isCalibrated: true, hasCapturedFrame: true, purpose: .midpoint(s1ID))
+        )
+        #expect(coordinator.hudState == nil)
+
+        // Show a mismatch pill, then toggle Pause Desk Checks Today -> dismisses pill and suppresses all checks.
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(position: .standing, isCalibrated: true, hasCapturedFrame: true, purpose: .midpoint(s1ID))
+        )
+        #expect(coordinator.hudState?.kind == .deskPositionCheck(expected: .sitting, detected: .standing))
+
+        coordinator.handleAction(.toggleDeskChecksPausedToday)
+        #expect(coordinator.isDeskChecksPausedToday == true)
+        #expect(coordinator.menuBarState.isDeskChecksPausedToday == true)
+        #expect(coordinator.hudState == nil)
+
+        // Completing session while paused does NOT emit completion desk check.
+        effects.removeAll()
+        clock.advance(by: 10 * 60)
+        coordinator.tick()
+        #expect(coordinator.state == .taskCompletePrompt)
+        #expect(effects.contains(where: { if case .requestDeskCheck = $0 { return true }; return false }) == false)
+        coordinator.handleAction(.stop)
+
+        // Reloading coordinator from same UserDefaults remembers paused state on the same logical day (even at 01:30 & 05:59).
+        clock.now = makeDate(day: 11, hour: 1, minute: 30)
+        let reloaded = PomodoroCoordinator(
+            config: Config(taskDuration: 20 * 60, breakDuration: 5 * 60),
+            store: InMemorySessionStore(),
+            preferences: UserDefaultsPreferencesStore(defaults: defaults),
+            clock: { clock.now },
+            calendar: makeCalendar(),
+            isDeskCalibrated: { true }
+        )
+        var reloadedEffects: [CoordinatorEffect] = []
+        reloaded.onEffect = { reloadedEffects.append($0) }
+
+        #expect(reloaded.isDeskChecksPausedToday == true)
+        #expect(reloaded.menuBarState.isDeskChecksPausedToday == true)
+
+        reloaded.handleAction(.requestStartPomodoro)
+        clock.advance(by: 10 * 60)
+        reloaded.tick()
+        #expect(reloadedEffects.contains(where: { if case .requestDeskCheck = $0 { return true }; return false }) == false)
+        reloaded.handleAction(.stop)
+
+        // Still paused at 05:59.
+        clock.now = makeDate(day: 11, hour: 5, minute: 59)
+        #expect(reloaded.isDeskChecksPausedToday == true)
+
+        // At 06:00 (next logical day) -> automatically unpaused and desk checks resume!
+        clock.now = makeDate(day: 11, hour: 6, minute: 0)
+        #expect(reloaded.isDeskChecksPausedToday == false)
+        #expect(reloaded.menuBarState.isDeskChecksPausedToday == false)
+
+        reloadedEffects.removeAll()
+        reloaded.handleAction(.requestStartPomodoro)
+        let resumedID = try #require(reloaded.currentSession?.id)
+        #expect(reloadedEffects.contains(.requestDeskCheck(.sessionStart(resumedID))))
+
+        // Toggling pause on and back off manually works the same day.
+        reloaded.handleAction(.toggleDeskChecksPausedToday)
+        #expect(reloaded.isDeskChecksPausedToday == true)
+        reloaded.handleAction(.toggleDeskChecksPausedToday)
+        #expect(reloaded.isDeskChecksPausedToday == false)
+    }
+
+    @Test("End-of-session webcam check updates active completion HUD in place without resetting stage, overtime, actions, or re-playing sound")
+    func sessionCompleteWebcamCheckUpdatesHUDInPlace() throws {
+        let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
+        let config = Config(
+            taskDuration: 20 * 60,
+            breakDuration: 5 * 60,
+            stage2EscalationSeconds: 90,
+            stage3EscalationSeconds: 240,
+            nudgePulseInterval: 30
+        )
+        let coordinator = PomodoroCoordinator(
+            config: config,
+            store: InMemorySessionStore(),
+            clock: { clock.now },
+            calendar: makeCalendar(),
+            isDeskCalibrated: { true }
+        )
+
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        let sessionID = try #require(coordinator.currentSession?.id)
+
+        // Complete pomodoro -> emits .taskComplete sound and .sessionComplete desk check.
+        effects.removeAll()
+        clock.advance(by: 20 * 60)
+        coordinator.tick()
+        #expect(coordinator.state == .taskCompletePrompt)
+        #expect(effects.contains(.playSound(.taskComplete)))
+        #expect(effects.contains(.requestDeskCheck(.sessionComplete(sessionID))))
+
+        // Advance into Stage 2 overtime (100s) before the async webcam check completes.
+        clock.advance(by: 100)
+        coordinator.tick()
+        let before = try #require(coordinator.hudState)
+        #expect(before.kind == .taskDone)
+        #expect(before.stage == .stage2)
+        #expect(before.overtimeSeconds == 100)
+        #expect(before.nudgePulseCount == 1)
+        #expect(before.completedPosition == .sitting)
+        #expect(before.nextExpectedPosition == .standing)
+
+        // Async completion check returns standing -> updates HUD in place!
+        effects.removeAll()
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(
+                position: .standing,
+                isCalibrated: true,
+                hasCapturedFrame: true,
+                purpose: .sessionComplete(sessionID)
+            )
+        )
+        let after = try #require(coordinator.hudState)
+        #expect(after.kind == before.kind)
+        #expect(after.stage == before.stage)
+        #expect(after.tone == before.tone)
+        #expect(after.overtimeSeconds == before.overtimeSeconds)
+        #expect(after.nudgePulseCount == before.nudgePulseCount)
+        #expect(after.showsEdgeGlow == before.showsEdgeGlow)
+        #expect(after.actions == before.actions)
+        #expect(after.dismissAction == before.dismissAction)
+        #expect(after.busyMessage == before.busyMessage)
+        #expect(after.completedPosition == .standing)
+        #expect(after.nextExpectedPosition == .sitting)
+        #expect(after.subtitle?.contains("Standing") == true)
+        #expect(effects.contains(.playSound(.taskComplete)) == false)
+
+        // Nil completion check leaves active HUD completely untouched.
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(position: nil, isCalibrated: true, hasCapturedFrame: true, purpose: .sessionComplete(sessionID))
+        )
+        #expect(coordinator.hudState == after)
+
+        // If the user already transitioned to break, a late completion check updates stored session without spawning a HUD.
+        coordinator.handleAction(.startBreak)
+        #expect(coordinator.hudState == nil)
+        coordinator.handleDeskDetectionResult(
+            DeskDetectionOutcome(position: .sitting, isCalibrated: true, hasCapturedFrame: true, purpose: .sessionComplete(sessionID))
+        )
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.sessions.first(where: { $0.id == sessionID })?.deskPosition == .sitting)
+    }
+
+    @Test("Menu bar state reports daily sit/stand balance across sessions and credited meetings and resets at 06:00")
+    func dailySitStandBalanceInMenuBarState() {
+        let clock = VirtualClock(start: makeDate(day: 10, hour: 15, minute: 0))
+        let yesterdaySitting = Session(
+            start: makeDate(day: 9, hour: 14, minute: 0),
+            end: makeDate(day: 9, hour: 14, minute: 25),
+            completed: true,
+            deskPosition: .sitting
+        )
+        let todaySit1 = Session(
+            start: makeDate(day: 10, hour: 9, minute: 0),
+            end: makeDate(day: 10, hour: 9, minute: 25),
+            completed: true,
+            deskPosition: .sitting
+        )
+        let todayStand1 = Session(
+            start: makeDate(day: 10, hour: 10, minute: 0),
+            end: makeDate(day: 10, hour: 10, minute: 25),
+            completed: true,
+            deskPosition: .standing
+        )
+        let todaySit2 = Session(
+            start: makeDate(day: 10, hour: 11, minute: 0),
+            end: makeDate(day: 10, hour: 11, minute: 25),
+            completed: true,
+            deskPosition: .sitting
+        )
+        let todayAbandoned = Session(
+            start: makeDate(day: 10, hour: 12, minute: 0),
+            end: makeDate(day: 10, hour: 12, minute: 5),
+            completed: false,
+            deskPosition: .standing
+        )
+        let todaySit3 = Session(
+            start: makeDate(day: 10, hour: 13, minute: 0),
+            end: makeDate(day: 10, hour: 13, minute: 25),
+            completed: true,
+            deskPosition: .sitting
+        )
+
+        let coordinator = PomodoroCoordinator(
+            config: Config(taskDuration: 25 * 60, breakDuration: 5 * 60),
+            store: InMemorySessionStore(sessions: [yesterdaySitting, todaySit1, todayStand1, todaySit2, todayAbandoned, todaySit3]),
+            clock: { clock.now },
+            calendar: makeCalendar(),
+            isDeskCalibrated: { false }
+        )
+
+        // 3 completed sitting + 1 completed standing today (yesterday & abandoned excluded).
+        #expect(coordinator.dailyPostureBalance() == DailyPostureBalance(sittingCount: 3, standingCount: 1))
+        #expect(coordinator.menuBarState.dailyPostureBalance == DailyPostureBalance(sittingCount: 3, standingCount: 1))
+        #expect(coordinator.menuBarState.postureBalanceText == "Today: 3 🪑 · 1 🧍")
+        #expect(coordinator.menuBarState.postureSuggestion == PostureSuggestion(position: .standing, strength: .firm, consecutiveSittingCount: 2))
+
+        // Crediting a standing meeting brings standing count to 2 -> "Today: 3 🪑 · 2 🧍".
+        coordinator.recordMeetingPosture(.standing)
+        #expect(coordinator.dailyPostureBalance() == DailyPostureBalance(sittingCount: 3, standingCount: 2))
+        #expect(coordinator.menuBarState.postureBalanceText == "Today: 3 🪑 · 2 🧍")
+        #expect(coordinator.menuBarState.postureSuggestion == PostureSuggestion(position: .sitting, strength: .gentle, consecutiveSittingCount: 0))
+
+        // A running session is not yet counted until it finishes into taskCompletePrompt.
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        #expect(coordinator.menuBarState.postureBalanceText == "Today: 3 🪑 · 2 🧍")
+
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.state == .taskCompletePrompt)
+        #expect(coordinator.menuBarState.postureBalanceText == "Today: 4 🪑 · 2 🧍")
+
+        // Next logical day (06:00) resets balance to 0 / 0.
+        coordinator.handleAction(.stop)
+        clock.now = makeDate(day: 11, hour: 6, minute: 0)
+        #expect(coordinator.dailyPostureBalance() == DailyPostureBalance(sittingCount: 0, standingCount: 0))
+        #expect(coordinator.menuBarState.postureBalanceText == "Today: 0 🪑 · 0 🧍")
     }
 }

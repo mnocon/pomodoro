@@ -9,6 +9,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var currentState: MenuBarState
 
     private let headerItem = NSMenuItem()
+    private let balanceHeaderItem = NSMenuItem()
     private let resumeItem = NSMenuItem()
     private let startItem = NSMenuItem()
     private let stopItem = NSMenuItem()
@@ -26,6 +27,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let deskStatusItem = NSMenuItem()
     private let deskNextTargetItem = NSMenuItem()
     private let deskSamplesCountItem = NSMenuItem()
+    private let pauseDeskChecksItem = NSMenuItem()
     private let markSittingItem = NSMenuItem()
     private let markStandingItem = NSMenuItem()
 
@@ -55,6 +57,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         currentState = state
         statusItem.button?.title = state.title
         headerItem.title = state.headerText
+        balanceHeaderItem.title = state.postureBalanceText
     }
 
     // MARK: - Menu
@@ -66,6 +69,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         headerItem.isEnabled = false
         menu.addItem(headerItem)
+        balanceHeaderItem.isEnabled = false
+        menu.addItem(balanceHeaderItem)
         menu.addItem(.separator())
 
         resumeItem.title = "Resume"
@@ -182,6 +187,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         detectNow.target = self
         submenu.addItem(detectNow)
 
+        pauseDeskChecksItem.title = "Pause Desk Checks Today"
+        pauseDeskChecksItem.target = self
+        pauseDeskChecksItem.action = #selector(togglePauseDeskChecksToday)
+        submenu.addItem(pauseDeskChecksItem)
+
         submenu.addItem(.separator())
 
         let saveSitting = NSMenuItem(title: "Save Current View as Sitting 🪑",
@@ -221,12 +231,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         headerItem.title = currentState.headerText
+        balanceHeaderItem.title = currentState.postureBalanceText
 
         let currentPos = currentState.currentSessionPosition ?? lastDetectedPosition()
         deskStatusItem.title = "Last detected: \(currentPos?.label ?? "Unknown")"
-        deskNextTargetItem.title = "Next pomodoro target: \(currentState.nextExpectedPosition.label)"
+        let suggestion = currentState.postureSuggestion
+        if suggestion.strength == .firm {
+            deskNextTargetItem.title = "Next pomodoro target: \(suggestion.position.label) (\(suggestion.consecutiveSittingCount) sitting in a row)"
+        } else {
+            deskNextTargetItem.title = "Next pomodoro target: \(suggestion.position.label)"
+        }
         let counts = sampleCounts()
         deskSamplesCountItem.title = "Reference photos: \(counts.sitting) 🪑, \(counts.standing) 🧍"
+        pauseDeskChecksItem.state = currentState.isDeskChecksPausedToday ? .on : .off
 
         markSittingItem.isEnabled = currentState.canOverrideSessionPosition
         markStandingItem.isEnabled = currentState.canOverrideSessionPosition
@@ -278,6 +295,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func showSummary() { onShowSummary?() }
 
     @objc private func detectDeskPositionNow() { onDetectDeskPosition?() }
+    @objc private func togglePauseDeskChecksToday() { onAction?(.toggleDeskChecksPausedToday) }
     @objc private func saveCurrentAsSitting() { onCaptureDeskSample?(.sitting) }
     @objc private func saveCurrentAsStanding() { onCaptureDeskSample?(.standing) }
     @objc private func markCurrentSitting() { onAction?(.overrideCurrentSessionPosition(.sitting)) }

@@ -74,6 +74,7 @@ public struct HUDState: Equatable {
     public let awayDuration: TimeInterval?
     public let completedPosition: DeskPosition?
     public let nextExpectedPosition: DeskPosition?
+    public let postureNudgeStrength: PostureNudgeStrength?
     public let canSaveSample: Bool
     public let busyMessage: String?
 
@@ -92,6 +93,7 @@ public struct HUDState: Equatable {
         awayDuration: TimeInterval? = nil,
         completedPosition: DeskPosition? = nil,
         nextExpectedPosition: DeskPosition? = nil,
+        postureNudgeStrength: PostureNudgeStrength? = nil,
         canSaveSample: Bool = false,
         busyMessage: String? = nil
     ) {
@@ -109,6 +111,7 @@ public struct HUDState: Equatable {
         self.awayDuration = awayDuration
         self.completedPosition = completedPosition
         self.nextExpectedPosition = nextExpectedPosition
+        self.postureNudgeStrength = postureNudgeStrength
         self.canSaveSample = canSaveSample
         self.busyMessage = busyMessage
     }

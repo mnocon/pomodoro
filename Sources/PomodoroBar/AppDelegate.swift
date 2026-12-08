@@ -30,7 +30,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             config: config,
             store: store,
             preferences: preferences,
-            deskCheckGateEnabled: true,
             isDeskCalibrated: { [weak self] in self?.deskDetector.isCalibrated ?? false },
             isModalDialogShowing: { [weak self] in self?.dialogs.isShowing ?? false }
         )
@@ -132,8 +131,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .requestDeskCheck(let purpose):
             deskDetector.detect { [weak self] result in
                 guard let self else { return }
-                if case .preStartGate = purpose {
+                switch purpose {
+                case .sessionStart, .recheck, .midpoint:
                     self.lastCapturedJPEG = result.jpegData
+                case .sessionComplete:
+                    break
                 }
                 self.coordinator.handleDeskDetectionResult(
                     DeskDetectionOutcome(
