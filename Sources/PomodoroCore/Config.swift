@@ -140,4 +140,12 @@ public extension Calendar {
         logicalStartOfDay(for: date, dayStartHour: dayStartHour) ==
             logicalStartOfDay(for: now, dayStartHour: dayStartHour)
     }
+
+    /// Exact timestamp when the next logical day begins (next `dayStartHour`:00 after `date`).
+    func nextLogicalStartOfDay(after date: Date, dayStartHour: Int = 6) -> Date {
+        let currentLogicalDay = logicalStartOfDay(for: date, dayStartHour: dayStartHour)
+        let nextDayBase = self.date(byAdding: .day, value: 1, to: currentLogicalDay)
+            ?? date.addingTimeInterval(24 * 3600)
+        return self.date(byAdding: .hour, value: dayStartHour, to: nextDayBase) ?? nextDayBase
+    }
 }

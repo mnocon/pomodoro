@@ -8,6 +8,9 @@ public struct MenuBarState: Equatable {
     public let overtimeSeconds: TimeInterval?
     public let currentSessionPosition: DeskPosition?
     public let nextExpectedPosition: DeskPosition
+    public let postureSuggestion: PostureSuggestion
+    public let dailyPostureBalance: DailyPostureBalance
+    public let postureBalanceText: String
     public let canStart: Bool
     public let canStop: Bool
     public let canExtend: Bool
@@ -15,6 +18,7 @@ public struct MenuBarState: Equatable {
     public let breakActionTitle: String
     public let canOverrideSessionPosition: Bool
     public let soundsEnabled: Bool
+    public let isDeskChecksPausedToday: Bool
 }
 
 public enum CoordinatorAction: Equatable {
@@ -31,8 +35,11 @@ public enum CoordinatorAction: Equatable {
     case promptPrimary
     case promptSecondary
     case promptDismiss
-    case saveSampleAndStart(DeskPosition)
+    case recheckDeskPosition
+    case stayInCurrentPosture
+    case saveDeskSample(DeskPosition)
     case overrideCurrentSessionPosition(DeskPosition)
+    case toggleDeskChecksPausedToday
     case appWillTerminate
 }
 
@@ -49,7 +56,7 @@ public final class PomodoroCoordinator {
     private let preferences: PreferencesStoring
     private let engine: PomodoroEngine
     private let clock: Clock
-    private let deskCheckGateEnabled: Bool
+    private let calendar: Calendar
     private let isDeskCalibrated: () -> Bool
     private let isModalDialogShowing: () -> Bool
 
@@ -58,16 +65,16 @@ public final class PomodoroCoordinator {
     private var longestAway: TimeInterval = 0
     private var lastIdleSeconds: TimeInterval = 0
     private var sleepStart: (date: Date, idle: TimeInterval)?
-    private var pendingPreStartExpectedPosition: DeskPosition?
     private var dismissedHeadsUpEndDate: Date?
     private var headsUpSoundPlayedEndDate: Date?
     private var startNagShownAt: Date?
     private var overtimeUnattended = false
     private var lastOvertimeActiveDate: Date?
     private var sleptAcrossCompletion = false
+    private var postureNudgeSilencedForSessionID: UUID?
+    private var meetingPostureEntries: [PostureEntry] = []
 
     public private(set) var hudState: HUDState?
-    public private(set) var isCheckingDeskPosition = false
 
     public var onStateChanged: (() -> Void)?
     public var onEffect: ((CoordinatorEffect) -> Void)?
@@ -86,7 +93,8 @@ public final class PomodoroCoordinator {
         self.store = store
         self.preferences = preferences
         self.clock = clock
-        self.deskCheckGateEnabled = deskCheckGateEnabled
+        self.calendar = calendar
+        let _ = deskCheckGateEnabled
         self.isDeskCalibrated = isDeskCalibrated
         self.isModalDialogShowing = isModalDialogShowing
         self.engine = PomodoroEngine(config: config, store: store, clock: clock, calendar: calendar)
@@ -100,15 +108,90 @@ public final class PomodoroCoordinator {
     public var remaining: TimeInterval? { engine.remaining() }
     public var soundsEnabled: Bool { preferences.soundsEnabled }
 
+    public var isDeskChecksPausedToday: Bool {
+        guard let pausedUntil = preferences.deskChecksPausedUntil else { return false }
+        return clock() < pausedUntil
+    }
+
     public func expectedDeskPosition() -> DeskPosition {
-        engine.expectedDeskPosition()
+        postureSuggestion().position
+    }
+
+    /// Soft streak posture suggestion for the logical day (since `config.dayStartHour`).
+    /// Includes completed sessions and any credited meeting postures (#8).
+    public func postureSuggestion() -> PostureSuggestion {
+        let entries = todayPostureEntries(now: clock())
+        guard let last = entries.last else {
+            return PostureSuggestion(position: .sitting, strength: .gentle, consecutiveSittingCount: 0)
+        }
+        if last.position == .standing {
+            return PostureSuggestion(position: .sitting, strength: .gentle, consecutiveSittingCount: 0)
+        }
+        var consecutiveSitting = 0
+        for entry in entries.reversed() {
+            if entry.position == .sitting {
+                consecutiveSitting += 1
+            } else {
+                break
+            }
+        }
+        let strength: PostureNudgeStrength = consecutiveSitting >= 2 ? .firm : .gentle
+        return PostureSuggestion(
+            position: .standing,
+            strength: strength,
+            consecutiveSittingCount: consecutiveSitting
+        )
+    }
+
+    /// Credits posture (e.g. `.standing` during a calendar meeting in #8) toward the
+    /// logical day's Sit ↔ Stand rhythm and daily balance.
+    public func recordMeetingPosture(_ position: DeskPosition, at timestamp: Date? = nil) {
+        let when = timestamp ?? clock()
+        meetingPostureEntries.append(PostureEntry(timestamp: when, position: position))
+        onStateChanged?()
+    }
+
+    /// Sitting vs standing balance for the current logical day (since `config.dayStartHour`),
+    /// including completed pomodoros and credited standing meetings (#8).
+    public func dailyPostureBalance() -> DailyPostureBalance {
+        let entries = todayPostureEntries(now: clock())
+        let sitting = entries.filter { $0.position == .sitting }.count
+        let standing = entries.filter { $0.position == .standing }.count
+        return DailyPostureBalance(sittingCount: sitting, standingCount: standing)
+    }
+
+    private func todayPostureEntries(now: Date) -> [PostureEntry] {
+        let runningID: UUID? = {
+            if case .runningTask = engine.state { return engine.currentSession?.id }
+            return nil
+        }()
+        let awaitingSealID: UUID? = (engine.state == .taskCompletePrompt) ? engine.currentSession?.id : nil
+
+        var entries: [PostureEntry] = store.sessions.compactMap { session in
+            guard session.id != runningID,
+                  let position = session.deskPosition,
+                  session.completed || session.id == awaitingSealID,
+                  calendar.isDateInLogicalToday(session.start, now: now, dayStartHour: config.dayStartHour) else {
+                return nil
+            }
+            return PostureEntry(timestamp: session.end ?? session.start, position: position)
+        }
+
+        let todayMeetings = meetingPostureEntries.filter {
+            calendar.isDateInLogicalToday($0.timestamp, now: now, dayStartHour: config.dayStartHour)
+        }
+        entries.append(contentsOf: todayMeetings)
+        entries.sort { $0.timestamp < $1.timestamp }
+        return entries
     }
 
     public var menuBarState: MenuBarState {
         let currentState = engine.state
         let remainingSecs = engine.remaining()
         let overtimeSecs = engine.overtime()
-        let nextTarget = engine.expectedDeskPosition()
+        let suggestion = postureSuggestion()
+        let nextTarget = suggestion.position
+        let balance = dailyPostureBalance()
         let currentPos = engine.currentSession?.deskPosition
 
         let title: String
@@ -181,13 +264,17 @@ public final class PomodoroCoordinator {
             overtimeSeconds: overtimeSecs,
             currentSessionPosition: currentPos,
             nextExpectedPosition: nextTarget,
+            postureSuggestion: suggestion,
+            dailyPostureBalance: balance,
+            postureBalanceText: balance.summaryText,
             canStart: canStart,
             canStop: canStop,
             canExtend: canExtend,
             canTakeBreak: canTakeBreak,
             breakActionTitle: breakActionTitle,
             canOverrideSessionPosition: canOverride,
-            soundsEnabled: preferences.soundsEnabled
+            soundsEnabled: preferences.soundsEnabled,
+            isDeskChecksPausedToday: isDeskChecksPausedToday
         )
     }
 
@@ -221,7 +308,6 @@ public final class PomodoroCoordinator {
         let shouldNag = engine.state == .idle
             && hudState == nil
             && !isModalDialogShowing()
-            && !isCheckingDeskPosition
         guard shouldNag, clock() >= snoozeUntil else {
             activeAccumulated = 0
             return
@@ -238,7 +324,7 @@ public final class PomodoroCoordinator {
             startNagShownAt = clock()
             hudState = makeStartNagHUD(
                 elapsedSeconds: 0,
-                nextExpectedPosition: engine.expectedDeskPosition()
+                nextExpectedPosition: postureSuggestion().position
             )
             onStateChanged?()
         }
@@ -300,14 +386,22 @@ public final class PomodoroCoordinator {
             handlePromptSecondary()
         case .promptDismiss:
             handlePromptDismiss()
-        case .saveSampleAndStart(let position):
-            onEffect?(.saveLastCapturedSample(position))
-            engine.startTask(initialPosition: position)
+        case .recheckDeskPosition:
+            recheckDeskPosition()
+        case .stayInCurrentPosture:
+            stayInCurrentPosture()
+        case .saveDeskSample(let position):
+            saveDeskSample(position)
         case .overrideCurrentSessionPosition(let position):
             guard let session = engine.currentSession else { return }
             engine.setDeskPosition(position, for: session.id)
+            if case .deskPositionCheck = hudState?.kind {
+                hudState = nil
+            }
             onEffect?(.reloadHistory)
             onStateChanged?()
+        case .toggleDeskChecksPausedToday:
+            toggleDeskChecksPausedToday()
         case .appWillTerminate:
             engine.appWillTerminate()
         }
@@ -315,44 +409,52 @@ public final class PomodoroCoordinator {
 
     public func handleDeskDetectionResult(_ result: DeskDetectionOutcome) {
         switch result.purpose {
-        case .preStartGate:
-            isCheckingDeskPosition = false
-            setPromptBusy(nil)
-            let expected = pendingPreStartExpectedPosition ?? engine.expectedDeskPosition()
-            pendingPreStartExpectedPosition = nil
-
-            guard result.isCalibrated, result.hasCapturedFrame else {
-                engine.startTask(initialPosition: nil)
+        case .sessionStart(let sessionID), .recheck(let sessionID), .midpoint(let sessionID):
+            guard case .runningTask = engine.state, engine.currentSession?.id == sessionID else {
                 return
             }
-
-            if result.position == expected {
-                engine.startTask(initialPosition: expected)
-            } else {
-                hudState = makeDeskPositionCheckHUD(
-                    expected: expected,
-                    detected: result.position,
-                    canSaveSample: result.hasCapturedFrame
-                )
-                onStateChanged?()
+            if case .recheck = result.purpose {
+                setPromptBusy(nil)
+            } else if isDeskChecksPausedToday {
+                return
             }
-
-        case .sessionStart(let sessionID), .midpoint(let sessionID):
-            guard let detected = result.position else { return }
+            guard result.isCalibrated, let detected = result.position else {
+                if case .recheck = result.purpose, case .deskPositionCheck = hudState?.kind {
+                    hudState = nil
+                    onStateChanged?()
+                }
+                return
+            }
             engine.setDeskPosition(detected, for: sessionID)
             onEffect?(.reloadHistory)
+
+            let suggestion = postureSuggestion()
+            let isSilenced = (postureNudgeSilencedForSessionID == sessionID)
+            if detected == suggestion.position {
+                if case .deskPositionCheck = hudState?.kind {
+                    hudState = nil
+                }
+            } else if !isSilenced, hudState?.kind != .taskHeadsUp {
+                hudState = makeDeskPositionCheckHUD(
+                    suggestion: suggestion,
+                    detected: detected,
+                    canSaveSample: result.hasCapturedFrame
+                )
+            }
             onStateChanged?()
 
         case .sessionComplete(let sessionID):
-            guard let detected = result.position else { return }
+            guard result.isCalibrated, let detected = result.position else { return }
             engine.setDeskPosition(detected, for: sessionID)
-            if let current = hudState, current.kind == .taskDone {
-                let away = longestAwaySoFar()
+            if engine.state == .taskCompletePrompt,
+               engine.currentSession?.id == sessionID,
+               let current = hudState,
+               current.kind == .taskDone {
                 hudState = makeTaskDoneHUD(
-                    overtimeSeconds: engine.overtime() ?? 0,
-                    awayDuration: away >= config.awayThreshold ? away : nil,
+                    overtimeSeconds: engine.overtime() ?? current.overtimeSeconds ?? 0,
+                    awayDuration: current.awayDuration,
                     completedPosition: detected,
-                    nextExpectedPosition: engine.expectedDeskPosition(),
+                    nextExpectedPosition: postureSuggestion().position,
                     busyMessage: current.busyMessage
                 )
             }
@@ -364,21 +466,61 @@ public final class PomodoroCoordinator {
     private func requestStartPomodoro() {
         switch engine.state {
         case .idle, .breakCompletePrompt, .taskCompletePrompt:
-            break
+            engine.startTask(initialPosition: nil)
         case .runningTask, .onBreak:
             return
         }
-        guard deskCheckGateEnabled else {
-            engine.startTask(initialPosition: nil)
-            return
-        }
-        guard !isCheckingDeskPosition else { return }
-        isCheckingDeskPosition = true
-        pendingPreStartExpectedPosition = engine.expectedDeskPosition()
+    }
+
+    private func recheckDeskPosition() {
+        guard case .runningTask = engine.state, let session = engine.currentSession else { return }
         if hudState != nil {
             setPromptBusy("📷 Checking desk position…")
         }
-        onEffect?(.requestDeskCheck(.preStartGate))
+        onEffect?(.requestDeskCheck(.recheck(session.id)))
+    }
+
+    private func stayInCurrentPosture() {
+        guard case .runningTask = engine.state, let session = engine.currentSession else { return }
+        if case .deskPositionCheck(let expected, let detected) = hudState?.kind {
+            let actual = detected ?? expected.opposite
+            engine.setDeskPosition(actual, for: session.id)
+        }
+        postureNudgeSilencedForSessionID = session.id
+        hudState = nil
+        onEffect?(.reloadHistory)
+        onStateChanged?()
+    }
+
+    private func saveDeskSample(_ position: DeskPosition) {
+        onEffect?(.saveLastCapturedSample(position))
+        if let session = engine.currentSession {
+            engine.setDeskPosition(position, for: session.id)
+        }
+        if case .deskPositionCheck = hudState?.kind {
+            hudState = nil
+        }
+        onEffect?(.reloadHistory)
+        onStateChanged?()
+    }
+
+    private func toggleDeskChecksPausedToday() {
+        if isDeskChecksPausedToday {
+            preferences.deskChecksPausedUntil = nil
+        } else {
+            preferences.deskChecksPausedUntil = calendar.nextLogicalStartOfDay(
+                after: clock(),
+                dayStartHour: config.dayStartHour
+            )
+            if case .deskPositionCheck = hudState?.kind {
+                hudState = nil
+            }
+        }
+        onStateChanged?()
+    }
+
+    private func shouldRunAutomaticDeskChecks() -> Bool {
+        isDeskCalibrated() && !isDeskChecksPausedToday
     }
 
     private func setPromptBusy(_ message: String?) {
@@ -398,6 +540,7 @@ public final class PomodoroCoordinator {
             awayDuration: current.awayDuration,
             completedPosition: current.completedPosition,
             nextExpectedPosition: current.nextExpectedPosition,
+            postureNudgeStrength: current.postureNudgeStrength,
             canSaveSample: current.canSaveSample,
             busyMessage: message
         )
@@ -406,7 +549,7 @@ public final class PomodoroCoordinator {
 
     private func handlePrimaryHotkey() {
         if case .deskPositionCheck = hudState?.kind {
-            requestStartPomodoro()
+            recheckDeskPosition()
             return
         }
         if hudState?.isSuggestingSkipBreak == true {
@@ -435,9 +578,6 @@ public final class PomodoroCoordinator {
                 startNagShownAt = nil
                 hudState = nil
                 onStateChanged?()
-            case .deskPositionCheck(let expected, let detected):
-                let actual = detected ?? expected.opposite
-                engine.startTask(initialPosition: actual)
             default:
                 break
             }
@@ -449,8 +589,10 @@ public final class PomodoroCoordinator {
         switch kind {
         case .taskDone:
             engine.startBreak()
-        case .breakDone, .startNag, .deskPositionCheck:
+        case .breakDone, .startNag:
             requestStartPomodoro()
+        case .deskPositionCheck:
+            recheckDeskPosition()
         case .taskHeadsUp, .breakHeadsUp:
             engine.extend()
         }
@@ -466,9 +608,8 @@ public final class PomodoroCoordinator {
             startNagShownAt = nil
             hudState = nil
             onStateChanged?()
-        case .deskPositionCheck(let expected, let detected):
-            let actual = detected ?? expected.opposite
-            engine.startTask(initialPosition: actual)
+        case .deskPositionCheck:
+            stayInCurrentPosture()
         }
     }
 
@@ -494,13 +635,8 @@ public final class PomodoroCoordinator {
             hudState = nil
             onStateChanged?()
         case .deskPositionCheck:
-            if engine.state == .taskCompletePrompt || engine.state == .breakCompletePrompt {
-                engine.dismissPrompt()
-            } else {
-                snoozeNag()
-                hudState = nil
-                onStateChanged?()
-            }
+            hudState = nil
+            onStateChanged?()
         }
     }
 
@@ -528,15 +664,17 @@ public final class PomodoroCoordinator {
             guard let self else { return }
             self.longestAway = 0
             self.lastIdleSeconds = 0
+            self.postureNudgeSilencedForSessionID = nil
             self.onEffect?(.reloadHistory)
             self.onStateChanged?()
-            if session.deskPosition == nil, self.isDeskCalibrated() {
+            if session.deskPosition == nil, self.shouldRunAutomaticDeskChecks() {
                 self.onEffect?(.requestDeskCheck(.sessionStart(session.id)))
             }
         }
         engine.onMidpointReached = { [weak self] session in
             guard let self else { return }
-            if self.isDeskCalibrated() {
+            guard self.postureNudgeSilencedForSessionID != session.id else { return }
+            if self.shouldRunAutomaticDeskChecks() {
                 self.onEffect?(.requestDeskCheck(.midpoint(session.id)))
             }
         }
@@ -572,12 +710,12 @@ public final class PomodoroCoordinator {
                 overtimeSeconds: engine.overtime() ?? 0,
                 awayDuration: away >= config.awayThreshold ? away : nil,
                 completedPosition: engine.currentSession?.deskPosition,
-                nextExpectedPosition: engine.expectedDeskPosition()
+                nextExpectedPosition: postureSuggestion().position
             )
             onEffect?(.reloadHistory)
             emitSoundIfEnabled(.taskComplete)
             onStateChanged?()
-            if let sessionID = engine.currentSession?.id, isDeskCalibrated() {
+            if let sessionID = engine.currentSession?.id, shouldRunAutomaticDeskChecks() {
                 onEffect?(.requestDeskCheck(.sessionComplete(sessionID)))
             }
             return
@@ -586,7 +724,7 @@ public final class PomodoroCoordinator {
             lastOvertimeActiveDate = nil
             hudState = makeBreakDoneHUD(
                 overtimeSeconds: engine.overtime() ?? 0,
-                nextExpectedPosition: engine.expectedDeskPosition()
+                nextExpectedPosition: postureSuggestion().position
             )
             emitSoundIfEnabled(.breakComplete)
         case .runningTask, .onBreak:
@@ -602,10 +740,7 @@ public final class PomodoroCoordinator {
             overtimeUnattended = false
             lastOvertimeActiveDate = nil
             sleptAcrossCompletion = false
-            if hudState?.kind != .startNag,
-               case .deskPositionCheck = hudState?.kind {
-                // Keep deskPositionCheck open while idle.
-            } else if hudState?.kind != .startNag {
+            if hudState?.kind != .startNag {
                 hudState = nil
             }
         }
@@ -626,7 +761,7 @@ public final class PomodoroCoordinator {
                     overtimeSeconds: overtime,
                     awayDuration: current.awayDuration,
                     completedPosition: current.completedPosition,
-                    nextExpectedPosition: current.nextExpectedPosition ?? engine.expectedDeskPosition(),
+                    nextExpectedPosition: current.nextExpectedPosition ?? postureSuggestion().position,
                     busyMessage: current.busyMessage
                 )
                 if hudState != updated {
@@ -639,7 +774,7 @@ public final class PomodoroCoordinator {
                 let overtime = engine.overtime() ?? 0
                 let updated = makeBreakDoneHUD(
                     overtimeSeconds: overtime,
-                    nextExpectedPosition: current.nextExpectedPosition ?? engine.expectedDeskPosition(),
+                    nextExpectedPosition: current.nextExpectedPosition ?? postureSuggestion().position,
                     busyMessage: current.busyMessage
                 )
                 if hudState != updated {
@@ -652,7 +787,7 @@ public final class PomodoroCoordinator {
                 let elapsed = max(0, clock().timeIntervalSince(shownAt))
                 let updated = makeStartNagHUD(
                     elapsedSeconds: elapsed,
-                    nextExpectedPosition: current.nextExpectedPosition ?? engine.expectedDeskPosition(),
+                    nextExpectedPosition: current.nextExpectedPosition ?? postureSuggestion().position,
                     busyMessage: current.busyMessage
                 )
                 if hudState != updated {
@@ -851,33 +986,46 @@ public final class PomodoroCoordinator {
     }
 
     private func makeDeskPositionCheckHUD(
-        expected: DeskPosition,
-        detected: DeskPosition?,
+        suggestion: PostureSuggestion,
+        detected: DeskPosition,
         canSaveSample: Bool
     ) -> HUDState {
-        let actual = detected ?? expected.opposite
+        let expected = suggestion.position
         var actions: [HUDActionButton] = [
-            HUDActionButton(title: "I'm \(expected.shortTitle) — Re-check", role: .primary, action: .promptPrimary),
-            HUDActionButton(title: "Start Anyway (\(actual.shortTitle))", role: .secondary, action: .promptSecondary),
+            HUDActionButton(title: "I'm \(expected.shortTitle) — Re-check", role: .primary, action: .recheckDeskPosition),
+            HUDActionButton(title: "Stay \(detected.shortTitle)", role: .secondary, action: .stayInCurrentPosture),
         ]
         if canSaveSample {
-            actions.append(HUDActionButton(title: "Save \(expected.shortTitle) Sample", role: .subtle, action: .saveSampleAndStart(expected)))
+            actions.append(HUDActionButton(title: "Save \(expected.shortTitle) Sample", role: .subtle, action: .saveDeskSample(expected)))
         }
+        let stage: EscalationStage
+        let title: String
         let subtitle: String
-        if let detected {
-            subtitle = "Detected \(detected.label); expected \(expected.label)"
-        } else {
-            subtitle = "Couldn't confirm \(expected.label)"
+        switch suggestion.strength {
+        case .firm:
+            stage = .stage2
+            title = "Time to stand (\(suggestion.consecutiveSittingCount) sitting in a row)"
+            subtitle = "You've sat for \(suggestion.consecutiveSittingCount) sessions in a row · Detected \(detected.label)"
+        case .gentle:
+            stage = .stage1
+            title = expected == .standing ? "Stand for this session?" : "Sit for this session?"
+            if expected == .standing, suggestion.consecutiveSittingCount == 1 {
+                subtitle = "1 sitting session in a row · Detected \(detected.label)"
+            } else {
+                subtitle = "Detected \(detected.label) · Suggested \(expected.label)"
+            }
         }
         return HUDState(
             kind: .deskPositionCheck(expected: expected, detected: detected),
-            stage: .stage1,
+            stage: stage,
             tone: .accent,
-            title: "Time to \(expected == .standing ? "stand" : "sit")",
+            title: title,
             subtitle: subtitle,
+            showsEdgeGlow: false,
             actions: actions,
             dismissAction: .promptDismiss,
             nextExpectedPosition: expected,
+            postureNudgeStrength: suggestion.strength,
             canSaveSample: canSaveSample
         )
     }
