@@ -114,6 +114,39 @@ public struct MeetingBlock: Equatable, Hashable, Identifiable {
     }
 }
 
+/// Offered when idle with 12–29 minutes before the next calendar meeting so the
+/// focus block finishes 5 minutes before the call begins.
+public struct FitToMeetingOption: Equatable, Hashable {
+    public let meetingBlockID: String
+    public let meetingStartDate: Date
+    public let focusDuration: TimeInterval
+    public let breakDuration: TimeInterval
+
+    public init(
+        meetingBlockID: String,
+        meetingStartDate: Date,
+        focusDuration: TimeInterval,
+        breakDuration: TimeInterval = 5 * 60
+    ) {
+        self.meetingBlockID = meetingBlockID
+        self.meetingStartDate = meetingStartDate
+        self.focusDuration = focusDuration
+        self.breakDuration = breakDuration
+    }
+
+    public var focusMinutes: Int {
+        max(1, Int(floor(focusDuration / 60)))
+    }
+
+    public var breakMinutes: Int {
+        max(1, Int(floor(breakDuration / 60)))
+    }
+
+    public var title: String {
+        "Fit to meeting (\(focusMinutes)m + \(breakMinutes)m break)"
+    }
+}
+
 /// Pure filtering and back-to-back merging rules for calendar meetings.
 public enum MeetingSchedule {
     public static func buildBlocks(

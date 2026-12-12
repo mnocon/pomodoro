@@ -173,7 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 switch purpose {
                 case .sessionStart, .recheck, .midpoint:
                     self.lastCapturedJPEG = result.jpegData
-                case .sessionComplete:
+                case .sessionComplete, .meeting:
                     break
                 }
                 self.coordinator.handleDeskDetectionResult(

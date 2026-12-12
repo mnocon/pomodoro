@@ -17,6 +17,9 @@ public struct Config: Equatable {
     public let pollInterval: TimeInterval
     /// Seconds remaining before a running pomodoro or break triggers a gentle heads-up pill.
     public let headsUpSeconds: TimeInterval
+    /// Seconds before an upcoming calendar meeting starts during a running pomodoro
+    /// when a mid-pomodoro meeting heads-up pill appears (default: 5 minutes).
+    public let meetingHeadsUpSeconds: TimeInterval
     /// Elapsed seconds before an ignored prompt escalates from Stage 1 (pill) to Stage 2 (card).
     public let stage2EscalationSeconds: TimeInterval
     /// Elapsed seconds before an ignored prompt escalates from Stage 2 (card) to Stage 3 (edge glow).
@@ -59,6 +62,7 @@ public struct Config: Equatable {
         snoozeDuration: TimeInterval = 5 * 60,
         pollInterval: TimeInterval = 5,
         headsUpSeconds: TimeInterval = 2 * 60,
+        meetingHeadsUpSeconds: TimeInterval = 5 * 60,
         stage2EscalationSeconds: TimeInterval = 90,
         stage3EscalationSeconds: TimeInterval = 240,
         nudgePulseInterval: TimeInterval = 30,
@@ -85,6 +89,7 @@ public struct Config: Equatable {
         self.snoozeDuration = snoozeDuration
         self.pollInterval = pollInterval
         self.headsUpSeconds = headsUpSeconds
+        self.meetingHeadsUpSeconds = meetingHeadsUpSeconds
         self.stage2EscalationSeconds = stage2EscalationSeconds
         self.stage3EscalationSeconds = stage3EscalationSeconds
         self.nudgePulseInterval = nudgePulseInterval
@@ -122,6 +127,7 @@ public struct Config: Equatable {
             snoozeDuration: seconds("snoozeSeconds", default: 5 * 60),
             pollInterval: seconds("pollSeconds", default: 5),
             headsUpSeconds: seconds("headsUpSeconds", default: 2 * 60),
+            meetingHeadsUpSeconds: seconds("meetingHeadsUpSeconds", default: 5 * 60),
             stage2EscalationSeconds: seconds("stage2EscalationSeconds", default: 90),
             stage3EscalationSeconds: seconds("stage3EscalationSeconds", default: 240),
             nudgePulseInterval: seconds("nudgePulseInterval", default: 30),

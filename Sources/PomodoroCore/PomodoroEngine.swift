@@ -91,6 +91,15 @@ public final class PomodoroEngine {
         }
     }
 
+    /// Completes and saves the currently running pomodoro cleanly at the current clock time
+    /// without entering `.taskCompletePrompt` (used for Wrap & Take Break and meeting auto-complete).
+    public func completeCurrentTask() {
+        guard case .runningTask = state else { return }
+        sealSession(completed: true)
+        overtimeStartDate = nil
+        state = .idle
+    }
+
     public func extend() {
         let increment = config.extendIncrement
         switch state {

@@ -203,7 +203,7 @@ struct CalendarMeetingTests {
 
     @Test("Active meeting silences idle, focus, and posture nudges and displays remaining minutes in menu bar")
     func activeMeetingSilencesAllNudgesAndShowsMenuBarStatus() {
-        let clock = VirtualClock(start: makeDate(hour: 9, minute: 55))
+        let clock = VirtualClock(start: makeDate(hour: 9, minute: 20))
         var effects: [CoordinatorEffect] = []
         var stateChanges = 0
         let coordinator = makeCoordinator(
@@ -240,7 +240,7 @@ struct CalendarMeetingTests {
         #expect(coordinator.hudState?.kind == .startNag)
 
         // Advance to 10:00: meeting starts -> startNag cleared, menu bar shows 📅 In meeting (30m left).
-        clock.advance(by: 5 * 60)
+        clock.advance(by: 40 * 60)
         coordinator.tick()
         #expect(coordinator.isInMeeting == true)
         #expect(coordinator.activeMeetingBlock?.id == "m1")

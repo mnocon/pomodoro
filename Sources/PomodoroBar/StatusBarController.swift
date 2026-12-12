@@ -12,7 +12,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let balanceHeaderItem = NSMenuItem()
     private let resumeItem = NSMenuItem()
     private let endMeetingEarlyItem = NSMenuItem()
+    private let standingDuringMeetingItem = NSMenuItem()
     private let startItem = NSMenuItem()
+    private let fitToMeetingItem = NSMenuItem()
     private let stopItem = NSMenuItem()
     private let extendItem = NSMenuItem()
     private let breakItem = NSMenuItem()
@@ -90,12 +92,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         endMeetingEarlyItem.isHidden = true
         menu.addItem(endMeetingEarlyItem)
 
+        standingDuringMeetingItem.title = "Standing During Meeting 🧍"
+        standingDuringMeetingItem.target = self
+        standingDuringMeetingItem.action = #selector(confirmStandingDuringMeeting)
+        standingDuringMeetingItem.isHidden = true
+        menu.addItem(standingDuringMeetingItem)
+
         startItem.title = "Start Pomodoro"
         startItem.target = self
         startItem.action = #selector(startPomodoro)
         startItem.keyEquivalent = "p"
         startItem.keyEquivalentModifierMask = [.control, .option, .command]
         menu.addItem(startItem)
+
+        fitToMeetingItem.target = self
+        fitToMeetingItem.action = #selector(startFitToMeeting)
+        fitToMeetingItem.isHidden = true
+        menu.addItem(fitToMeetingItem)
 
         stopItem.title = "Stop Pomodoro"
         stopItem.target = self
@@ -279,6 +292,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             : "Available only when running from PomodoroBar.app (scripts/make-app.sh)"
 
         startItem.isEnabled = currentState.canStart
+        if let fit = currentState.fitToMeetingOption {
+            fitToMeetingItem.title = fit.title
+            fitToMeetingItem.isHidden = false
+            fitToMeetingItem.isEnabled = true
+        } else {
+            fitToMeetingItem.isHidden = true
+            fitToMeetingItem.isEnabled = false
+        }
         stopItem.isEnabled = currentState.canStop
         extendItem.isEnabled = currentState.canExtend
         breakItem.title = currentState.breakActionTitle
@@ -289,6 +310,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         endMeetingEarlyItem.isHidden = !currentState.canEndMeetingEarly
         endMeetingEarlyItem.isEnabled = currentState.canEndMeetingEarly
+
+        standingDuringMeetingItem.isHidden = !currentState.isInMeeting
+        standingDuringMeetingItem.isEnabled = currentState.isInMeeting
+        standingDuringMeetingItem.state = currentState.isStandingConfirmedForActiveMeeting ? .on : .off
 
         let activePreset = currentState.pauseState?.preset
         pause15Item.state = (activePreset == .fifteenMinutes) ? .on : .off
@@ -360,6 +385,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func resumePause() { onAction?(.resume) }
     @objc private func endMeetingEarly() { onAction?(.endMeetingEarly) }
+    @objc private func confirmStandingDuringMeeting() { onAction?(.confirmStandingForMeeting) }
+    @objc private func startFitToMeeting() { onAction?(.startFitToMeeting) }
     @objc private func pause15Min() { onAction?(.pause(.fifteenMinutes)) }
     @objc private func pause30Min() { onAction?(.pause(.thirtyMinutes)) }
     @objc private func pause1Hour() { onAction?(.pause(.oneHour)) }

@@ -26,12 +26,14 @@ public enum HUDTone: Equatable {
 public enum HUDKind: Equatable {
     case taskHeadsUp
     case breakHeadsUp
+    case meetingHeadsUp
     case taskDone
     case breakDone
     case startNag
     case deskPositionCheck(expected: DeskPosition, detected: DeskPosition?)
     case windDown
     case bedtime
+    case preMeetingBreather
     case postMeetingBreather
 }
 

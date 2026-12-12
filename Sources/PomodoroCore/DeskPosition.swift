@@ -31,6 +31,7 @@ public enum DeskCheckPurpose: Equatable {
     case recheck(UUID)
     case midpoint(UUID)
     case sessionComplete(UUID)
+    case meeting(String)
 }
 
 public enum PostureNudgeStrength: Equatable {
