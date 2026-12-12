@@ -4,42 +4,6 @@ import PomodoroCore
 
 @Suite("URLCommands")
 struct URLCommandTests {
-    private func makeCalendar() -> Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        return calendar
-    }
-
-    private func makeDate(
-        year: Int = 2026,
-        month: Int = 5,
-        day: Int = 10,
-        hour: Int = 10,
-        minute: Int = 0,
-        second: Int = 0
-    ) -> Date {
-        let components = DateComponents(
-            calendar: makeCalendar(),
-            timeZone: TimeZone(secondsFromGMT: 0),
-            year: year, month: month, day: day,
-            hour: hour, minute: minute, second: second
-        )
-        return components.date!
-    }
-
-    private func makeCoordinator(
-        clock: VirtualClock,
-        config: Config = Config(taskDuration: 25 * 60, breakDuration: 5 * 60, longBreakDuration: 15 * 60)
-    ) -> PomodoroCoordinator {
-        PomodoroCoordinator(
-            config: config,
-            store: InMemorySessionStore(),
-            preferences: InMemoryPreferencesStore(),
-            clock: { clock.now },
-            calendar: makeCalendar()
-        )
-    }
-
     @Test("pomodorobar://start and pomodorobar://end-meeting parse case-insensitively with trailing slashes and drive coordinator transitions")
     func startAndEndMeetingCommands() throws {
         #expect(URLCommand(url: try #require(URL(string: "pomodorobar://start"))) == .start)

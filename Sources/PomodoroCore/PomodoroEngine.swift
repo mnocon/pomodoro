@@ -15,7 +15,6 @@ public final class PomodoroEngine {
     private let config: Config
     private let store: SessionStoring
     private let clock: Clock
-    private let calendar: Calendar
 
     public private(set) var currentSession: Session?
     public private(set) var overtimeStartDate: Date?
@@ -33,18 +32,15 @@ public final class PomodoroEngine {
     public var onMidpointReached: ((Session) -> Void)?
     public var onSessionSealed: ((Session, _ interactive: Bool) -> Void)?
     public var resolveCompletedFinishDate: ((_ scheduledFinish: Date, _ now: Date) -> Date)?
-    public var isTaskModeActive: (() -> Bool)?
 
     public init(
         config: Config,
         store: SessionStoring,
-        clock: @escaping Clock = Date.init,
-        calendar: Calendar = .current
+        clock: @escaping Clock = Date.init
     ) {
         self.config = config
         self.store = store
         self.clock = clock
-        self.calendar = calendar
     }
 
     public func startTask(initialPosition: DeskPosition? = nil, duration: TimeInterval? = nil) {
@@ -155,48 +151,6 @@ public final class PomodoroEngine {
         }
     }
 
-    public func setGoal(_ goal: String?, for id: UUID) {
-        let trimmed = goal?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = (trimmed?.isEmpty == false) ? trimmed : nil
-        if var session = currentSession, session.id == id {
-            session.goal = value
-            currentSession = session
-            store.update(session)
-        } else if value != nil, var sealed = store.sessions.first(where: { $0.id == id }) {
-            sealed.goal = value
-            store.update(sealed)
-        }
-    }
-
-    public func abortSession(id: UUID) {
-        guard let session = currentSession, session.id == id else { return }
-        currentSession = nil
-        currentTaskDuration = nil
-        pendingFinish = nil
-        midpointCheckedSessionID = nil
-        store.remove(id: session.id)
-        state = .idle
-    }
-
-    public func expectedDeskPosition(now: Date? = nil) -> DeskPosition {
-        let reference = now ?? clock()
-        let runningID: UUID? = {
-            if case .runningTask = state { return currentSession?.id }
-            return nil
-        }()
-        let todaySessions = store.sessions
-            .filter {
-                $0.id != runningID &&
-                calendar.isDateInLogicalToday($0.start, now: reference, dayStartHour: config.dayStartHour)
-            }
-            .sorted { $0.start < $1.start }
-
-        if let lastPosition = todaySessions.compactMap(\.deskPosition).last {
-            return lastPosition.opposite
-        }
-        return .sitting
-    }
-
     public func tick() {
         let now = clock()
         switch state {
@@ -262,7 +216,7 @@ public final class PomodoroEngine {
             goalAchieved: nil,
             endComment: nil,
             nocodbTaskID: nil,
-            taskModeAtStart: isTaskModeActive?() ?? false,
+            taskModeAtStart: false,
             deskPosition: initialPosition
         )
         currentSession = session

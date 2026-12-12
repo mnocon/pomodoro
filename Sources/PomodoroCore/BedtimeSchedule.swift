@@ -25,27 +25,27 @@ public struct BedtimeSchedule {
         calendar.logicalStartOfDay(for: date, dayStartHour: config.dayStartHour)
     }
 
-    /// Wall-clock timestamp for `(hour, minute)` belonging to the logical day containing `date`.
+    /// Wall-clock timestamp for `time` belonging to the logical day containing `date`.
     /// Hours earlier than `dayStartHour` (e.g. `00:30`) wrap onto the following calendar date
     /// within the same logical day.
-    public func dateInLogicalDay(of date: Date, hour: Int, minute: Int) -> Date {
+    public func dateInLogicalDay(of date: Date, at time: ClockTime) -> Date {
         let baseMidnight = logicalDay(for: date)
         let calendarDay: Date
-        if hour < config.dayStartHour {
+        if time.hour < config.dayStartHour {
             calendarDay = calendar.date(byAdding: .day, value: 1, to: baseMidnight) ?? baseMidnight
         } else {
             calendarDay = baseMidnight
         }
-        return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: calendarDay)
-            ?? calendarDay.addingTimeInterval(TimeInterval(hour * 3600 + minute * 60))
+        return calendar.date(bySettingHour: time.hour, minute: time.minute, second: 0, of: calendarDay)
+            ?? calendarDay.addingTimeInterval(TimeInterval(time.hour * 3600 + time.minute * 60))
     }
 
     public func windDownDate(for date: Date) -> Date {
-        dateInLogicalDay(of: date, hour: config.windDownHour, minute: config.windDownMinute)
+        dateInLogicalDay(of: date, at: config.windDownTime)
     }
 
     public func bedtimeDate(for date: Date) -> Date {
-        dateInLogicalDay(of: date, hour: config.bedtimeHour, minute: config.bedtimeMinute)
+        dateInLogicalDay(of: date, at: config.bedtimeTime)
     }
 
     public func phase(at now: Date) -> BedtimePhase {

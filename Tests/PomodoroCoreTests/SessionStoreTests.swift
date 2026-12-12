@@ -70,14 +70,10 @@ struct SessionStoreTests {
 
         let clock = VirtualClock(start: Date(timeIntervalSince1970: 1_780_000_000))
         let store = JSONSessionStore(fileURL: fileURL, clock: { clock.now })
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        let coordinator = PomodoroCoordinator(
+        let coordinator = makeCoordinator(
+            clock: clock,
             config: Config(taskDuration: 25 * 60, breakDuration: 5 * 60),
-            store: store,
-            clock: { clock.now },
-            calendar: calendar,
-            deskCheckGateEnabled: false
+            store: store
         )
 
         coordinator.handleAction(.startPomodoro(initialPosition: .standing))

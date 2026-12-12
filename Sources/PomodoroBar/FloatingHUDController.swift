@@ -54,14 +54,42 @@ final class FloatingHUDController: NSObject {
         }
     }
 
-    // MARK: - Non-activating HUD Action Button
+    // MARK: - Non-activating HUD Action Buttons
 
-    private final class HUDButton: NSButton {
+    private class HoverTrackingButton: NSButton {
+        private(set) var isHovered = false
+        private var trackingArea: NSTrackingArea?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let trackingArea { removeTrackingArea(trackingArea) }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            isHovered = true
+            needsDisplay = true
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isHovered = false
+            needsDisplay = true
+        }
+    }
+
+    private final class HUDButton: HoverTrackingButton {
         let role: HUDActionButton.Role
         let tone: HUDTone
         let coordinatorAction: CoordinatorAction
-        private var isHovered = false
-        private var trackingArea: NSTrackingArea?
 
         init(
             button: HUDActionButton,
@@ -87,35 +115,10 @@ final class FloatingHUDController: NSObject {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
         override var intrinsicContentSize: NSSize {
             let font = self.font ?? .systemFont(ofSize: 13, weight: .semibold)
             let size = (title as NSString).size(withAttributes: [.font: font])
             return NSSize(width: ceil(size.width) + 22, height: 28)
-        }
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            if let trackingArea { removeTrackingArea(trackingArea) }
-            let area = NSTrackingArea(
-                rect: bounds,
-                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                owner: self,
-                userInfo: nil
-            )
-            addTrackingArea(area)
-            trackingArea = area
-        }
-
-        override func mouseEntered(with event: NSEvent) {
-            isHovered = true
-            needsDisplay = true
-        }
-
-        override func mouseExited(with event: NSEvent) {
-            isHovered = false
-            needsDisplay = true
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -194,10 +197,8 @@ final class FloatingHUDController: NSObject {
         }
     }
 
-    private final class DismissButton: NSButton {
+    private final class DismissButton: HoverTrackingButton {
         let coordinatorAction: CoordinatorAction
-        private var isHovered = false
-        private var trackingArea: NSTrackingArea?
 
         init(action coordinatorAction: CoordinatorAction, target: AnyObject?, selector: Selector) {
             self.coordinatorAction = coordinatorAction
@@ -212,32 +213,7 @@ final class FloatingHUDController: NSObject {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
         override var intrinsicContentSize: NSSize { NSSize(width: 24, height: 24) }
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            if let trackingArea { removeTrackingArea(trackingArea) }
-            let area = NSTrackingArea(
-                rect: bounds,
-                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                owner: self,
-                userInfo: nil
-            )
-            addTrackingArea(area)
-            trackingArea = area
-        }
-
-        override func mouseEntered(with event: NSEvent) {
-            isHovered = true
-            needsDisplay = true
-        }
-
-        override func mouseExited(with event: NSEvent) {
-            isHovered = false
-            needsDisplay = true
-        }
 
         override func draw(_ dirtyRect: NSRect) {
             if isHovered || isHighlighted {
@@ -262,7 +238,6 @@ final class FloatingHUDController: NSObject {
 
     // MARK: - State
 
-    private let config: Config
     private var panel: HUDPanel?
     private var visualEffectView: NSVisualEffectView?
     private var titleLabel: NSTextField?
@@ -274,8 +249,8 @@ final class FloatingHUDController: NSObject {
 
     var onAction: ((CoordinatorAction) -> Void)?
 
-    init(config: Config) {
-        self.config = config
+    override init() {
+        super.init()
     }
 
     deinit {
@@ -311,7 +286,7 @@ final class FloatingHUDController: NSObject {
         updateEdgeGlow(for: state)
 
         if let prevPulse = previous?.nudgePulseCount, state.nudgePulseCount > prevPulse {
-            triggerGentleNudgePulse(tone: state.tone)
+            triggerGentleNudgePulse()
         }
     }
 
@@ -428,9 +403,10 @@ final class FloatingHUDController: NSObject {
 
         let subtitleText = displaySubtitle(for: state)
         let subtitle = NSTextField(labelWithString: subtitleText ?? "")
-        subtitle.font = .systemFont(ofSize: 12.5, weight: .regular)
+        subtitle.font = .systemFont(ofSize: isCompactPill ? 11.5 : 12.5, weight: .regular)
         subtitle.textColor = NSColor.white.withAlphaComponent(0.75)
         subtitle.lineBreakMode = .byTruncatingTail
+        subtitle.maximumNumberOfLines = 1
         subtitle.isHidden = (subtitleText == nil)
         self.subtitleLabel = subtitle
 
@@ -451,14 +427,29 @@ final class FloatingHUDController: NSObject {
         }
 
         if isCompactPill {
+            let titleRow = NSStackView()
+            titleRow.orientation = .horizontal
+            titleRow.alignment = .centerY
+            titleRow.spacing = 8
+            titleRow.detachesHiddenViews = true
+            titleRow.addArrangedSubview(title)
+            titleRow.addArrangedSubview(badge)
+
+            let textStack = NSStackView()
+            textStack.orientation = .vertical
+            textStack.alignment = .leading
+            textStack.spacing = 2
+            textStack.detachesHiddenViews = true
+            textStack.addArrangedSubview(titleRow)
+            textStack.addArrangedSubview(subtitle)
+
             let row = NSStackView()
             row.orientation = .horizontal
             row.alignment = .centerY
             row.spacing = 10
             row.translatesAutoresizingMaskIntoConstraints = false
 
-            row.addArrangedSubview(title)
-            row.addArrangedSubview(badge)
+            row.addArrangedSubview(textStack)
             for btn in actionButtons {
                 row.addArrangedSubview(btn)
             }
@@ -542,6 +533,7 @@ final class FloatingHUDController: NSObject {
 
     private func displaySubtitle(for state: HUDState) -> String? {
         if state.busyMessage != nil { return nil }
+        if state.kind == .bedtime, state.stage == .stage1 { return nil }
         return state.subtitle
     }
 
@@ -586,7 +578,7 @@ final class FloatingHUDController: NSObject {
 
     // MARK: - Gentle Stage 2+ Nudge Pulse Animation
 
-    private func triggerGentleNudgePulse(tone: HUDTone) {
+    private func triggerGentleNudgePulse() {
         guard let layer = visualEffectView?.layer else { return }
 
         let borderPulse = CABasicAnimation(keyPath: "borderWidth")
@@ -604,8 +596,6 @@ final class FloatingHUDController: NSObject {
         opacityPulse.autoreverses = true
         opacityPulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         layer.add(opacityPulse, forKey: "nudgeOpacityPulse")
-
-        let _ = tone // tone is already reflected in layer.borderColor
     }
 
     // MARK: - Stage 3 Click-Through Screen-Edge Glow

@@ -4,46 +4,6 @@ import PomodoroCore
 
 @Suite("CalendarMeetings")
 struct CalendarMeetingTests {
-    private func makeCalendar() -> Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        return calendar
-    }
-
-    private func makeDate(
-        year: Int = 2026,
-        month: Int = 5,
-        day: Int = 10,
-        hour: Int = 9,
-        minute: Int = 0,
-        second: Int = 0
-    ) -> Date {
-        let components = DateComponents(
-            calendar: makeCalendar(),
-            timeZone: TimeZone(secondsFromGMT: 0),
-            year: year, month: month, day: day,
-            hour: hour, minute: minute, second: second
-        )
-        return components.date!
-    }
-
-    private func makeCoordinator(
-        clock: VirtualClock,
-        config: Config = Config(taskDuration: 25 * 60, breakDuration: 5 * 60, extendIncrement: 5 * 60),
-        store: SessionStoring = InMemorySessionStore(),
-        preferences: PreferencesStoring = InMemoryPreferencesStore(),
-        isDeskCalibrated: @escaping () -> Bool = { false }
-    ) -> PomodoroCoordinator {
-        PomodoroCoordinator(
-            config: config,
-            store: store,
-            preferences: preferences,
-            clock: { clock.now },
-            calendar: makeCalendar(),
-            isDeskCalibrated: isDeskCalibrated
-        )
-    }
-
     @Test("Filters events to selected calendars, timed Busy non-declined meetings, merges adjacent/overlapping blocks, and persists selection")
     func filtersMergesAndPersistsCalendarSelection() throws {
         let suiteName = "dev.marek.pomodorobar.tests.\(UUID().uuidString)"
@@ -575,5 +535,120 @@ struct CalendarMeetingTests {
         coordinator.handleAction(.toggleCalendarSelection("work"))
         #expect(coordinator.isInMeeting == false)
         #expect(coordinator.hudState == nil)
+    }
+
+    @Test("Meetings overlapping taskCompletePrompt, breakCompletePrompt, or onBreak ending mid-meeting resolve cleanly to idle and show post-meeting breather on end")
+    func meetingsOverlappingPromptsOrMidMeetingBreakResolveToIdleAndShowBreather() throws {
+        let clock = VirtualClock(start: makeDate(hour: 9, minute: 30))
+        var effects: [CoordinatorEffect] = []
+        let coordinator = makeCoordinator(
+            clock: clock,
+            config: Config(taskDuration: 25 * 60, breakDuration: 5 * 60)
+        )
+        coordinator.onEffect = { effects.append($0) }
+
+        let cal = CalendarInfo(id: "work", title: "Work")
+        let events = [
+            CalendarEventSnapshot(
+                id: "m1",
+                title: "Standup",
+                startDate: makeDate(hour: 10, minute: 0),
+                endDate: makeDate(hour: 10, minute: 30),
+                calendarID: "work"
+            ),
+            CalendarEventSnapshot(
+                id: "m2",
+                title: "Design Sync",
+                startDate: makeDate(hour: 11, minute: 0),
+                endDate: makeDate(hour: 11, minute: 30),
+                calendarID: "work"
+            ),
+            CalendarEventSnapshot(
+                id: "m3",
+                title: "Retro",
+                startDate: makeDate(hour: 12, minute: 0),
+                endDate: makeDate(hour: 12, minute: 30),
+                calendarID: "work"
+            ),
+        ]
+        coordinator.updateCalendarSnapshot(calendars: [cal], events: events)
+
+        // 1. Meeting m1 starts while in .taskCompletePrompt (finished at 09:55, ignored until 10:00).
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        clock.now = makeDate(hour: 9, minute: 55)
+        coordinator.tick()
+        #expect(coordinator.state == .taskCompletePrompt)
+        #expect(coordinator.hudState?.kind == .taskDone)
+
+        clock.now = makeDate(hour: 10, minute: 0)
+        coordinator.tick()
+        #expect(coordinator.isInMeeting == true)
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.hudState == nil)
+        #expect(coordinator.sessions.count == 1)
+        #expect(coordinator.sessions[0].completed == true)
+
+        // When m1 ends at 10:30: zero stranded overtime, menu bar shows 🍅, Stage 1 post-meeting breather appears.
+        clock.now = makeDate(hour: 10, minute: 30)
+        coordinator.tick()
+        #expect(coordinator.isInMeeting == false)
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.menuBarState.title == "🍅")
+        #expect(coordinator.menuBarState.overtimeSeconds == nil)
+        #expect(coordinator.hudState?.kind == .postMeetingBreather)
+        #expect(coordinator.hudState?.stage == .stage1)
+        coordinator.handleAction(.promptDismiss)
+
+        // 2. Meeting m2 starts while in .breakCompletePrompt (break finished at 10:55, ignored until 11:00).
+        clock.now = makeDate(hour: 10, minute: 50)
+        coordinator.handleAction(.startBreak)
+        clock.now = makeDate(hour: 10, minute: 55)
+        coordinator.tick()
+        #expect(coordinator.state == .breakCompletePrompt)
+        #expect(coordinator.hudState?.kind == .breakDone)
+
+        clock.now = makeDate(hour: 11, minute: 0)
+        coordinator.tick()
+        #expect(coordinator.isInMeeting == true)
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.hudState == nil)
+
+        // When m2 ends at 11:30: zero stranded overtime, Stage 1 post-meeting breather appears.
+        clock.now = makeDate(hour: 11, minute: 30)
+        coordinator.tick()
+        #expect(coordinator.isInMeeting == false)
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.menuBarState.title == "🍅")
+        #expect(coordinator.menuBarState.overtimeSeconds == nil)
+        #expect(coordinator.hudState?.kind == .postMeetingBreather)
+        #expect(coordinator.hudState?.stage == .stage1)
+        coordinator.handleAction(.promptDismiss)
+
+        // 3. .onBreak started at 11:58 (ends 12:03) finishes mid-meeting during m3 (12:00-12:30).
+        clock.now = makeDate(hour: 11, minute: 58)
+        coordinator.handleAction(.startBreak)
+        #expect(coordinator.state == .onBreak(endDate: makeDate(hour: 12, minute: 3)))
+
+        clock.now = makeDate(hour: 12, minute: 0)
+        coordinator.tick()
+        #expect(coordinator.isInMeeting == true)
+        #expect(coordinator.hudState == nil)
+
+        effects.removeAll()
+        clock.now = makeDate(hour: 12, minute: 3)
+        coordinator.tick()
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.hudState == nil)
+        #expect(!effects.contains(.playSound(.breakComplete)))
+
+        // When m3 ends at 12:30: zero stranded overtime, Stage 1 post-meeting breather appears.
+        clock.now = makeDate(hour: 12, minute: 30)
+        coordinator.tick()
+        #expect(coordinator.isInMeeting == false)
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.menuBarState.title == "🍅")
+        #expect(coordinator.menuBarState.overtimeSeconds == nil)
+        #expect(coordinator.hudState?.kind == .postMeetingBreather)
+        #expect(coordinator.hudState?.stage == .stage1)
     }
 }

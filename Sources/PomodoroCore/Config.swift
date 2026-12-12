@@ -1,5 +1,20 @@
 import Foundation
 
+/// Local wall-clock time-of-day (24-hour `hour` and `minute`).
+public struct ClockTime: Equatable, Hashable {
+    public let hour: Int
+    public let minute: Int
+
+    public init(hour: Int, minute: Int) {
+        self.hour = hour
+        self.minute = minute
+    }
+
+    public var label: String {
+        String(format: "%02d:%02d", hour, minute)
+    }
+}
+
 /// App configuration. Every duration can be overridden for testing via
 /// command-line arguments, which macOS maps into UserDefaults automatically:
 ///
@@ -43,14 +58,17 @@ public struct Config: Equatable {
     public let awayThreshold: TimeInterval
     /// Hour of the day (0–23) when a new logical day begins (default: 6 AM).
     public let dayStartHour: Int
-    /// Local wall-clock hour/minute for the gentle evening wind-down pill (default: 22:30).
-    public let windDownHour: Int
-    public let windDownMinute: Int
-    /// Local wall-clock hour/minute for the escalating bedtime guard (default: 22:45).
-    public let bedtimeHour: Int
-    public let bedtimeMinute: Int
+    /// Local wall-clock time for the gentle evening wind-down pill (default: 22:30).
+    public let windDownTime: ClockTime
+    /// Local wall-clock time for the escalating bedtime guard (default: 22:45).
+    public let bedtimeTime: ClockTime
     /// Snooze interval offered by the Bedtime HUD past bedtime (default: 10 minutes).
     public let bedtimeSnoozeSeconds: TimeInterval
+
+    public var windDownHour: Int { windDownTime.hour }
+    public var windDownMinute: Int { windDownTime.minute }
+    public var bedtimeHour: Int { bedtimeTime.hour }
+    public var bedtimeMinute: Int { bedtimeTime.minute }
 
     public init(
         taskDuration: TimeInterval = 25 * 60,
@@ -101,10 +119,8 @@ public struct Config: Equatable {
         self.menuTaskLimit = menuTaskLimit
         self.awayThreshold = awayThreshold
         self.dayStartHour = dayStartHour
-        self.windDownHour = windDownHour
-        self.windDownMinute = windDownMinute
-        self.bedtimeHour = bedtimeHour
-        self.bedtimeMinute = bedtimeMinute
+        self.windDownTime = ClockTime(hour: windDownHour, minute: windDownMinute)
+        self.bedtimeTime = ClockTime(hour: bedtimeHour, minute: bedtimeMinute)
         self.bedtimeSnoozeSeconds = bedtimeSnoozeSeconds
     }
 
@@ -152,8 +168,8 @@ public struct Config: Equatable {
     public var longBreakShortLabel: String { Config.compactDurationLabel(longBreakDuration) }
     public var snoozeLabel: String { Config.durationLabel(snoozeDuration) }
     public var bedtimeSnoozeShortLabel: String { Config.compactDurationLabel(bedtimeSnoozeSeconds) }
-    public var windDownTimeLabel: String { String(format: "%02d:%02d", windDownHour, windDownMinute) }
-    public var bedtimeTimeLabel: String { String(format: "%02d:%02d", bedtimeHour, bedtimeMinute) }
+    public var windDownTimeLabel: String { windDownTime.label }
+    public var bedtimeTimeLabel: String { bedtimeTime.label }
 
     public static func durationLabel(_ interval: TimeInterval) -> String {
         if interval >= 60 && interval.truncatingRemainder(dividingBy: 60) == 0 {

@@ -2,57 +2,8 @@ import Foundation
 import Testing
 import PomodoroCore
 
-final class VirtualClock {
-    var now: Date
-
-    init(start: Date = Date(timeIntervalSince1970: 1_700_000_000)) {
-        self.now = start
-    }
-
-    func advance(by seconds: TimeInterval) {
-        now = now.addingTimeInterval(seconds)
-    }
-}
-
 @Suite("PomodoroCoordinator")
 struct PomodoroCoordinatorTests {
-    private func makeCalendar() -> Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        return calendar
-    }
-
-    private func makeDate(
-        year: Int = 2026,
-        month: Int = 5,
-        day: Int = 10,
-        hour: Int = 9,
-        minute: Int = 0,
-        second: Int = 0
-    ) -> Date {
-        let components = DateComponents(
-            calendar: makeCalendar(),
-            timeZone: TimeZone(secondsFromGMT: 0),
-            year: year, month: month, day: day,
-            hour: hour, minute: minute, second: second
-        )
-        return components.date!
-    }
-
-    private func makeCoordinator(
-        clock: VirtualClock,
-        config: Config = Config(taskDuration: 25 * 60, breakDuration: 5 * 60, extendIncrement: 5 * 60),
-        store: SessionStoring = InMemorySessionStore(),
-        deskCheckGateEnabled: Bool = false
-    ) -> PomodoroCoordinator {
-        PomodoroCoordinator(
-            config: config,
-            store: store,
-            clock: { clock.now },
-            calendar: makeCalendar(),
-            deskCheckGateEnabled: deskCheckGateEnabled
-        )
-    }
 
     @Test("Starting a pomodoro counts down and completes into task-done prompt")
     func startPomodoroCountsDownAndCompletesIntoPrompt() {
@@ -212,7 +163,7 @@ struct PomodoroCoordinatorTests {
     @Test("Primary hotkey and prompt actions advance cleanly through the focus/break cycle")
     func primaryHotkeyAndPromptActions() {
         let clock = VirtualClock(start: makeDate(hour: 9, minute: 0))
-        let coordinator = makeCoordinator(clock: clock, deskCheckGateEnabled: false)
+        let coordinator = makeCoordinator(clock: clock)
 
         // Hotkey from idle starts pomodoro.
         coordinator.handleAction(.primaryHotkey)
@@ -715,8 +666,7 @@ struct PomodoroCoordinatorTests {
             store: InMemorySessionStore(),
             preferences: prefs,
             clock: { clock.now },
-            calendar: makeCalendar(),
-            deskCheckGateEnabled: false
+            calendar: makeCalendar()
         )
 
         var sounds: [SoundCue] = []
@@ -764,8 +714,7 @@ struct PomodoroCoordinatorTests {
             store: InMemorySessionStore(),
             preferences: UserDefaultsPreferencesStore(defaults: defaults),
             clock: { clock.now },
-            calendar: makeCalendar(),
-            deskCheckGateEnabled: false
+            calendar: makeCalendar()
         )
         reloaded.onEffect = { effect in
             if case .playSound(let cue) = effect {
@@ -919,7 +868,6 @@ struct PomodoroCoordinatorTests {
         #expect(coordinator.isPaused == true)
         #expect(coordinator.pauseState?.preset == .thirtyMinutes)
         #expect(coordinator.pauseState?.until == pauseStart.addingTimeInterval(30 * 60))
-        #expect(coordinator.pauseState?.isDaytimePause == true)
         #expect(coordinator.menuBarState.isPaused == true)
         #expect(coordinator.menuBarState.title == "🍅 ⏸ 30m")
 
@@ -1002,7 +950,6 @@ struct PomodoroCoordinatorTests {
         #expect(coordinator.isPaused == true)
         #expect(coordinator.pauseState?.preset == .restOfToday)
         #expect(coordinator.pauseState?.until == makeDate(year: 2026, month: 5, day: 11, hour: 6, minute: 0))
-        #expect(coordinator.pauseState?.isDaytimePause == true)
         #expect(coordinator.menuBarState.title == "🍅 ⏸ Today")
 
         // Still paused during daytime (21:00); idle start-nag activity is suppressed.
@@ -1184,6 +1131,60 @@ struct PomodoroCoordinatorTests {
         coordinator.tick()
         #expect(coordinator.hudState?.kind == .taskDone)
         #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == false)
+    }
+
+    @Test("Long-break consecutive streak resets on an abandoned pomodoro")
+    func longBreakStreakResetsOnAbandonedPomodoro() {
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 10, hour: 9, minute: 0))
+        let config = Config(
+            taskDuration: 25 * 60,
+            breakDuration: 5 * 60,
+            longBreakDuration: 15 * 60,
+            longBreakCadence: 3,
+            dayStartHour: 6
+        )
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        // Complete 2 pomodoros in a row -> streak = 2.
+        for _ in 0..<2 {
+            coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+            clock.advance(by: 25 * 60)
+            coordinator.tick()
+            coordinator.handleAction(.promptDismiss)
+            clock.advance(by: 5 * 60)
+        }
+        #expect(coordinator.consecutiveCompletedPomodoros == 2)
+
+        // Start a 3rd pomodoro, then abandon it via stop (completed == false) -> streak resets to 0.
+        coordinator.handleAction(.startPomodoro(initialPosition: .standing))
+        clock.advance(by: 5 * 60)
+        coordinator.handleAction(.stop)
+        #expect(coordinator.sessions.last?.completed == false)
+        #expect(coordinator.consecutiveCompletedPomodoros == 0)
+
+        // Complete the next pomodoro -> streak is 1 (not 3), so Long Break must NOT be offered.
+        clock.advance(by: 60)
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.consecutiveCompletedPomodoros == 1)
+        #expect(coordinator.shouldOfferLongBreak == false)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == false)
+        coordinator.handleAction(.promptDismiss)
+
+        // Completing 2 more consecutive pomodoros (3 consecutive since the abandon) DOES offer Long Break.
+        for _ in 0..<2 {
+            clock.advance(by: 60)
+            coordinator.handleAction(.startPomodoro(initialPosition: .standing))
+            clock.advance(by: 25 * 60)
+            coordinator.tick()
+            if coordinator.consecutiveCompletedPomodoros < 3 {
+                coordinator.handleAction(.promptDismiss)
+            }
+        }
+        #expect(coordinator.consecutiveCompletedPomodoros == 3)
+        #expect(coordinator.shouldOfferLongBreak == true)
+        #expect(coordinator.hudState?.actions.contains(where: { $0.action == .startLongBreak }) == true)
     }
 
     @Test("Clicking Stay Sitting silences posture nudging for the rest of the current session including midpoint re-nags")
@@ -1693,6 +1694,75 @@ struct PomodoroCoordinatorTests {
         #expect(coordinator.sessions.count == 1)
     }
 
+    @Test("Wind-down wrap-up offer appears when becoming idle between 22:30 and 22:45 after being busy at 22:30 without replaying sound")
+    func windDownWrapUpOfferAppearsWhenBecomingIdleAfterBusyAt2230() throws {
+        // Scenario 1: Running pomodoro crosses 22:30 and finishes at 22:35.
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 10))
+        let config = Config(taskDuration: 25 * 60, breakDuration: 5 * 60, activityWindow: 15, pollInterval: 5)
+        let coordinator = makeCoordinator(clock: clock, config: config)
+
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        #expect(coordinator.state == .runningTask(endDate: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 35)))
+
+        // Cross 22:30 while running task -> wind-down sound plays once.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 30)
+        coordinator.tick()
+        #expect(effects.filter { $0 == .playSound(.windDown) }.count == 1)
+
+        // Pomodoro completes at 22:35 -> user dismisses taskDone and becomes idle with 10m left before 22:45.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 35)
+        coordinator.tick()
+        #expect(coordinator.state == .taskCompletePrompt)
+        #expect(coordinator.hudState?.kind == .taskDone)
+
+        coordinator.handleAction(.promptDismiss)
+        coordinator.tick()
+        #expect(coordinator.state == .idle)
+
+        let wrapUpHUD = try #require(coordinator.hudState)
+        #expect(wrapUpHUD.kind == .windDown)
+        #expect(wrapUpHUD.stage == .stage1)
+        #expect(wrapUpHUD.tone == .warmAmber)
+        #expect(wrapUpHUD.actions == [
+            HUDActionButton(title: "Wrap up (10m)", role: .primary, action: .startWrapUp)
+        ])
+        // Wind-down sound must NOT replay when the wrap-up offer appears.
+        #expect(effects.filter { $0 == .playSound(.windDown) }.count == 1)
+
+        // Dismissing the wrap-up offer keeps it dismissed on subsequent ticks.
+        coordinator.handleAction(.promptDismiss)
+        #expect(coordinator.hudState == nil)
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 37)
+        coordinator.tick()
+        #expect(coordinator.hudState == nil)
+
+        // Scenario 2: On break across 22:30 on next day -> ending break at 22:33 offers Wrap up (12m) without replaying sound.
+        effects.removeAll()
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 22, minute: 28)
+        coordinator.handleAction(.startBreak)
+        #expect(coordinator.state == .onBreak(endDate: makeDate(year: 2026, month: 5, day: 12, hour: 22, minute: 33)))
+
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 22, minute: 30)
+        coordinator.tick()
+        #expect(effects.filter { $0 == .playSound(.windDown) }.count == 1)
+
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 22, minute: 33)
+        coordinator.tick()
+        #expect(coordinator.state == .breakCompletePrompt)
+        coordinator.handleAction(.promptDismiss)
+        coordinator.tick()
+
+        let breakWrapUp = try #require(coordinator.hudState)
+        #expect(breakWrapUp.kind == .windDown)
+        #expect(breakWrapUp.actions == [
+            HUDActionButton(title: "Wrap up (12m)", role: .primary, action: .startWrapUp)
+        ])
+        #expect(effects.filter { $0 == .playSound(.windDown) }.count == 1)
+    }
+
     @Test("From 22:45 until 06:00 active usage shows warm-toned Bedtime HUD with +Xm past 22:45, escalates Stage 1-3 across midnight, and clears at 06:00")
     func bedtime2245To0600EscalatesAndWrapsMidnight() throws {
         // Start away from Mac at 22:44 -> crossing 22:45 while away should not show Bedtime HUD yet.
@@ -1989,5 +2059,141 @@ struct PomodoroCoordinatorTests {
         midnightCoordinator.tick()
         #expect(midnightCoordinator.hudState?.kind == .bedtime)
         #expect(midnightCoordinator.hudState?.subtitle == "+10m past 00:00")
+    }
+
+    @Test("Active meetings silence wind-down and bedtime HUD and sound mid-call, and guard engages immediately on meeting end")
+    func activeMeetingsSilenceWindDownAndBedtimeUntilMeetingEnds() throws {
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 25))
+        let coordinator = makeCoordinator(clock: clock, config: Config(pollInterval: 5))
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        let cal = CalendarInfo(id: "work", title: "Work")
+        let windDownCall = CalendarEventSnapshot(
+            id: "late-1",
+            title: "West Coast Sync",
+            startDate: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 25),
+            endDate: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 40),
+            calendarID: "work"
+        )
+        let bedtimeCall = CalendarEventSnapshot(
+            id: "late-2",
+            title: "Incident Bridge",
+            startDate: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 42),
+            endDate: makeDate(year: 2026, month: 5, day: 11, hour: 23, minute: 10),
+            calendarID: "work"
+        )
+        coordinator.updateCalendarSnapshot(calendars: [cal], events: [windDownCall, bedtimeCall])
+        #expect(coordinator.isInMeeting == true)
+
+        // Crossing 22:30 during an active meeting must NOT show wind-down HUD or play wind-down sound.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 30)
+        coordinator.tick()
+        coordinator.handleActivitySample(idleSeconds: 1)
+        #expect(coordinator.hudState == nil)
+        #expect(!effects.contains(.playSound(.windDown)))
+
+        // When call 1 ends naturally at 22:40 (still in wind-down): wind-down evaluates immediately with Wrap up (5m).
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 40)
+        coordinator.tick()
+        #expect(coordinator.isInMeeting == false)
+        let windDownHUD = try #require(coordinator.hudState)
+        #expect(windDownHUD.kind == .windDown)
+        #expect(windDownHUD.actions == [
+            HUDActionButton(title: "Wrap up (5m)", role: .primary, action: .startWrapUp)
+        ])
+        #expect(effects.filter { $0 == .playSound(.windDown) }.count == 1)
+
+        // Call 2 begins at 22:42 -> clears wind-down HUD and silences crossing 22:45 bedtime.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 42)
+        coordinator.tick()
+        #expect(coordinator.isInMeeting == true)
+        #expect(coordinator.hudState == nil)
+
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 50)
+        coordinator.tick()
+        coordinator.handleActivitySample(idleSeconds: 1)
+        #expect(coordinator.hudState == nil)
+        #expect(!effects.contains(.playSound(.bedtime)))
+
+        // Ending call 2 early at 22:55 -> Bedtime HUD takes priority over post-meeting breather and engages immediately.
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 55)
+        coordinator.handleAction(.endMeetingEarly)
+        #expect(coordinator.isInMeeting == false)
+        let bedtimeHUD = try #require(coordinator.hudState)
+        #expect(bedtimeHUD.kind == .bedtime)
+        #expect(bedtimeHUD.stage == .stage1)
+        #expect(bedtimeHUD.subtitle == "+10m past 22:45")
+        #expect(effects.filter { $0 == .playSound(.bedtime) }.count == 1)
+    }
+
+    @Test("Past 22:45 non-wrap-up running timers and completion prompts auto-resolve cleanly to idle so bedtime cannot be bypassed")
+    func past2245NonWrapUpTimersAndCompletionPromptsAutoResolveToBedtime() throws {
+        // 1. Regular 25m pomodoro started at 22:25 finishes at 22:50 -> auto-resolves to idle & Bedtime HUD.
+        let clock = VirtualClock(start: makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 25))
+        let coordinator = makeCoordinator(
+            clock: clock,
+            config: Config(taskDuration: 25 * 60, breakDuration: 5 * 60, pollInterval: 5)
+        )
+        var effects: [CoordinatorEffect] = []
+        coordinator.onEffect = { effects.append($0) }
+
+        coordinator.handleAction(.startPomodoro(initialPosition: .sitting))
+        clock.now = makeDate(year: 2026, month: 5, day: 11, hour: 22, minute: 50)
+        coordinator.tick()
+
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.sessions.count == 1)
+        #expect(coordinator.sessions[0].completed == true)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.subtitle == "+5m past 22:45")
+        #expect(!effects.contains(.playSound(.taskComplete)))
+        #expect(effects.contains(.playSound(.bedtime)))
+
+        // 2. Break started at 22:42 on next day finishes at 22:47 -> auto-resolves to idle & Bedtime HUD.
+        effects.removeAll()
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 22, minute: 42)
+        coordinator.tick()
+        coordinator.handleAction(.startBreak)
+        clock.now = makeDate(year: 2026, month: 5, day: 12, hour: 22, minute: 47)
+        coordinator.tick()
+
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.subtitle == "+2m past 22:45")
+        #expect(!effects.contains(.playSound(.breakComplete)))
+        #expect(effects.contains(.playSound(.bedtime)))
+
+        // 3. Already on .taskCompletePrompt (finished at 22:43) when crossing 22:45 -> auto-resolves to Bedtime HUD.
+        effects.removeAll()
+        clock.now = makeDate(year: 2026, month: 5, day: 13, hour: 22, minute: 18)
+        coordinator.tick()
+        coordinator.handleAction(.startPomodoro(initialPosition: .standing))
+        clock.now = makeDate(year: 2026, month: 5, day: 13, hour: 22, minute: 43)
+        coordinator.tick()
+        #expect(coordinator.state == .taskCompletePrompt)
+        #expect(coordinator.hudState?.kind == .taskDone)
+
+        clock.now = makeDate(year: 2026, month: 5, day: 13, hour: 22, minute: 45)
+        coordinator.tick()
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.sessions.last?.completed == true)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.subtitle == "+0m past 22:45")
+
+        // 4. Already on .breakCompletePrompt (finished at 22:43) when crossing 22:45 -> auto-resolves to Bedtime HUD.
+        clock.now = makeDate(year: 2026, month: 5, day: 14, hour: 22, minute: 38)
+        coordinator.tick()
+        coordinator.handleAction(.startBreak)
+        clock.now = makeDate(year: 2026, month: 5, day: 14, hour: 22, minute: 43)
+        coordinator.tick()
+        #expect(coordinator.state == .breakCompletePrompt)
+        #expect(coordinator.hudState?.kind == .breakDone)
+
+        clock.now = makeDate(year: 2026, month: 5, day: 14, hour: 22, minute: 45)
+        coordinator.tick()
+        #expect(coordinator.state == .idle)
+        #expect(coordinator.hudState?.kind == .bedtime)
+        #expect(coordinator.hudState?.subtitle == "+0m past 22:45")
     }
 }

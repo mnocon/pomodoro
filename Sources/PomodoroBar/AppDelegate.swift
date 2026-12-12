@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         statusBar = StatusBarController(initialState: coordinator.menuBarState, config: config)
-        hud = FloatingHUDController(config: config)
+        hud = FloatingHUDController()
         summary = SummaryWindowController()
         summary.dayStartHour = config.dayStartHour
         hotkey = HotkeyManager()

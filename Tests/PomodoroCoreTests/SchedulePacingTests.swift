@@ -4,46 +4,6 @@ import PomodoroCore
 
 @Suite("SchedulePacing")
 struct SchedulePacingTests {
-    private func makeCalendar() -> Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        return calendar
-    }
-
-    private func makeDate(
-        year: Int = 2026,
-        month: Int = 5,
-        day: Int = 10,
-        hour: Int = 9,
-        minute: Int = 0,
-        second: Int = 0
-    ) -> Date {
-        let components = DateComponents(
-            calendar: makeCalendar(),
-            timeZone: TimeZone(secondsFromGMT: 0),
-            year: year, month: month, day: day,
-            hour: hour, minute: minute, second: second
-        )
-        return components.date!
-    }
-
-    private func makeCoordinator(
-        clock: VirtualClock,
-        config: Config = Config(taskDuration: 25 * 60, breakDuration: 5 * 60, extendIncrement: 5 * 60),
-        store: SessionStoring = InMemorySessionStore(),
-        preferences: PreferencesStoring = InMemoryPreferencesStore(),
-        isDeskCalibrated: @escaping () -> Bool = { false }
-    ) -> PomodoroCoordinator {
-        PomodoroCoordinator(
-            config: config,
-            store: store,
-            preferences: preferences,
-            clock: { clock.now },
-            calendar: makeCalendar(),
-            isDeskCalibrated: isDeskCalibrated
-        )
-    }
-
     @Test("Config provides 5-minute default meetingHeadsUpSeconds and loads UserDefaults/CLI override")
     func configMeetingHeadsUpSecondsDefaultAndOverride() throws {
         let defaultConfig = Config()
