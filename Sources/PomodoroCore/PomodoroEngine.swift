@@ -18,6 +18,7 @@ public final class PomodoroEngine {
 
     public private(set) var currentSession: Session?
     public private(set) var overtimeStartDate: Date?
+    public private(set) var currentIntervalStartDate: Date?
     private var currentTaskDuration: TimeInterval?
     private var pendingFinish: Date?
     private var midpointCheckedSessionID: UUID?
@@ -60,11 +61,15 @@ public final class PomodoroEngine {
         switch state {
         case .taskCompletePrompt:
             sealSession(completed: true)
+            let now = clock()
             overtimeStartDate = nil
-            state = .onBreak(endDate: clock().addingTimeInterval(length))
+            currentIntervalStartDate = now
+            state = .onBreak(endDate: now.addingTimeInterval(length))
         case .idle:
+            let now = clock()
             overtimeStartDate = nil
-            state = .onBreak(endDate: clock().addingTimeInterval(length))
+            currentIntervalStartDate = now
+            state = .onBreak(endDate: now.addingTimeInterval(length))
         default:
             break
         }
@@ -74,13 +79,16 @@ public final class PomodoroEngine {
         switch state {
         case .runningTask:
             sealSession(completed: false)
+            currentIntervalStartDate = nil
             state = .idle
         case .onBreak, .breakCompletePrompt:
             overtimeStartDate = nil
+            currentIntervalStartDate = nil
             state = .idle
         case .taskCompletePrompt:
             sealSession(completed: true)
             overtimeStartDate = nil
+            currentIntervalStartDate = nil
             state = .idle
         case .idle:
             break
@@ -93,6 +101,7 @@ public final class PomodoroEngine {
         guard case .runningTask = state else { return }
         sealSession(completed: true)
         overtimeStartDate = nil
+        currentIntervalStartDate = nil
         state = .idle
     }
 
@@ -104,12 +113,20 @@ public final class PomodoroEngine {
         case .onBreak(let end):
             state = .onBreak(endDate: end.addingTimeInterval(increment))
         case .taskCompletePrompt:
+            let now = clock()
             pendingFinish = nil
             overtimeStartDate = nil
-            state = .runningTask(endDate: clock().addingTimeInterval(increment))
+            if currentIntervalStartDate == nil {
+                currentIntervalStartDate = currentSession?.start ?? now
+            }
+            state = .runningTask(endDate: now.addingTimeInterval(increment))
         case .breakCompletePrompt:
+            let now = clock()
             overtimeStartDate = nil
-            state = .onBreak(endDate: clock().addingTimeInterval(increment))
+            if currentIntervalStartDate == nil {
+                currentIntervalStartDate = now
+            }
+            state = .onBreak(endDate: now.addingTimeInterval(increment))
         case .idle:
             break
         }
@@ -120,9 +137,11 @@ public final class PomodoroEngine {
         case .taskCompletePrompt:
             sealSession(completed: true)
             overtimeStartDate = nil
+            currentIntervalStartDate = nil
             state = .idle
         case .breakCompletePrompt:
             overtimeStartDate = nil
+            currentIntervalStartDate = nil
             state = .idle
         default:
             break
@@ -138,6 +157,7 @@ public final class PomodoroEngine {
         default:
             break
         }
+        currentIntervalStartDate = nil
     }
 
     public func setDeskPosition(_ position: DeskPosition, for id: UUID) {
@@ -220,6 +240,7 @@ public final class PomodoroEngine {
             deskPosition: initialPosition
         )
         currentSession = session
+        currentIntervalStartDate = now
         currentTaskDuration = length
         midpointCheckedSessionID = nil
         store.append(session)
