@@ -190,60 +190,41 @@ public final class PomodoroCoordinator {
         if isTerminating {
             return .idle(at: now)
         }
+        let state: LiveTimerState
+        let startedAt: Date?
+        let endDate: Date?
         switch engine.state {
         case .idle:
-            return LiveStateSnapshot(
-                state: .idle,
-                startedAt: nil,
-                endDate: nil,
-                totalSeconds: nil,
-                isPaused: isPaused,
-                isInMeeting: isInMeeting,
-                updatedAt: now
-            )
-        case .runningTask(let endDate):
-            let startedAt = engine.currentIntervalStartDate ?? engine.currentSession?.start ?? now
-            return LiveStateSnapshot(
-                state: .runningTask,
-                startedAt: startedAt,
-                endDate: endDate,
-                totalSeconds: max(0, endDate.timeIntervalSince(startedAt)),
-                isPaused: isPaused,
-                isInMeeting: isInMeeting,
-                updatedAt: now
+            (state, startedAt, endDate) = (.idle, nil, nil)
+        case .runningTask(let end):
+            (state, startedAt, endDate) = (
+                .runningTask,
+                engine.currentIntervalStartDate ?? engine.currentSession?.start ?? now,
+                end
             )
         case .taskCompletePrompt:
-            return LiveStateSnapshot(
-                state: .taskCompletePrompt,
-                startedAt: nil,
-                endDate: nil,
-                totalSeconds: nil,
-                isPaused: isPaused,
-                isInMeeting: isInMeeting,
-                updatedAt: now
-            )
-        case .onBreak(let endDate):
-            let startedAt = engine.currentIntervalStartDate ?? now
-            return LiveStateSnapshot(
-                state: .onBreak,
-                startedAt: startedAt,
-                endDate: endDate,
-                totalSeconds: max(0, endDate.timeIntervalSince(startedAt)),
-                isPaused: isPaused,
-                isInMeeting: isInMeeting,
-                updatedAt: now
+            (state, startedAt, endDate) = (.taskCompletePrompt, nil, nil)
+        case .onBreak(let end):
+            (state, startedAt, endDate) = (
+                .onBreak,
+                engine.currentIntervalStartDate ?? now,
+                end
             )
         case .breakCompletePrompt:
-            return LiveStateSnapshot(
-                state: .breakCompletePrompt,
-                startedAt: nil,
-                endDate: nil,
-                totalSeconds: nil,
-                isPaused: isPaused,
-                isInMeeting: isInMeeting,
-                updatedAt: now
-            )
+            (state, startedAt, endDate) = (.breakCompletePrompt, nil, nil)
         }
+        let totalSeconds = startedAt.flatMap { start in
+            endDate.map { max(0, $0.timeIntervalSince(start)) }
+        }
+        return LiveStateSnapshot(
+            state: state,
+            startedAt: startedAt,
+            endDate: endDate,
+            totalSeconds: totalSeconds,
+            isPaused: isPaused,
+            isInMeeting: isInMeeting,
+            updatedAt: now
+        )
     }
 
     public var fitToMeetingOption: FitToMeetingOption? {
