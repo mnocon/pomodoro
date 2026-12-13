@@ -11,6 +11,7 @@ public enum URLCommand: Equatable, Hashable {
     case endMeeting
     case start
     case startBreak(long: Bool)
+    case endBreak
     case pause(minutes: Int)
     case resume
 
@@ -43,6 +44,8 @@ public enum URLCommand: Equatable, Hashable {
                 .lowercased()
             let isLong = (rawLong == "true" || rawLong == "1")
             self = .startBreak(long: isLong)
+        case "end-break":
+            self = .endBreak
         case "pause":
             let rawMinutes = queryItems
                 .first { $0.name.lowercased() == "minutes" }?

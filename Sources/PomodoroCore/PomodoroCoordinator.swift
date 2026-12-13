@@ -108,6 +108,7 @@ public final class PomodoroCoordinator {
     private var windDownDismissedForLogicalDay: Date?
     private var bedtimeShownAt: Date?
     private var bedtimeSnoozeUntil: Date = .distantPast
+    private var isTerminating = false
 
     public private(set) var hudState: HUDState?
 
@@ -183,6 +184,67 @@ public final class PomodoroCoordinator {
     }
 
     public var isInMeeting: Bool { activeMeetingBlock != nil }
+
+    public var liveStateSnapshot: LiveStateSnapshot {
+        let now = clock()
+        if isTerminating {
+            return .idle(at: now)
+        }
+        switch engine.state {
+        case .idle:
+            return LiveStateSnapshot(
+                state: .idle,
+                startedAt: nil,
+                endDate: nil,
+                totalSeconds: nil,
+                isPaused: isPaused,
+                isInMeeting: isInMeeting,
+                updatedAt: now
+            )
+        case .runningTask(let endDate):
+            let startedAt = engine.currentIntervalStartDate ?? engine.currentSession?.start ?? now
+            return LiveStateSnapshot(
+                state: .runningTask,
+                startedAt: startedAt,
+                endDate: endDate,
+                totalSeconds: max(0, endDate.timeIntervalSince(startedAt)),
+                isPaused: isPaused,
+                isInMeeting: isInMeeting,
+                updatedAt: now
+            )
+        case .taskCompletePrompt:
+            return LiveStateSnapshot(
+                state: .taskCompletePrompt,
+                startedAt: nil,
+                endDate: nil,
+                totalSeconds: nil,
+                isPaused: isPaused,
+                isInMeeting: isInMeeting,
+                updatedAt: now
+            )
+        case .onBreak(let endDate):
+            let startedAt = engine.currentIntervalStartDate ?? now
+            return LiveStateSnapshot(
+                state: .onBreak,
+                startedAt: startedAt,
+                endDate: endDate,
+                totalSeconds: max(0, endDate.timeIntervalSince(startedAt)),
+                isPaused: isPaused,
+                isInMeeting: isInMeeting,
+                updatedAt: now
+            )
+        case .breakCompletePrompt:
+            return LiveStateSnapshot(
+                state: .breakCompletePrompt,
+                startedAt: nil,
+                endDate: nil,
+                totalSeconds: nil,
+                isPaused: isPaused,
+                isInMeeting: isInMeeting,
+                updatedAt: now
+            )
+        }
+    }
 
     public var fitToMeetingOption: FitToMeetingOption? {
         let now = clock()
@@ -447,6 +509,8 @@ public final class PomodoroCoordinator {
             handleAction(.requestStartPomodoro)
         case .startBreak(let long):
             handleAction(long ? .startLongBreak : .startBreak)
+        case .endBreak:
+            handleAction(.endBreak)
         case .pause(let minutes):
             handleAction(.pause(.minutes(minutes)))
         case .resume:
@@ -529,6 +593,7 @@ public final class PomodoroCoordinator {
         case .confirmStandingForMeeting:
             confirmStandingForMeeting()
         case .appWillTerminate:
+            isTerminating = true
             engine.appWillTerminate()
         }
     }

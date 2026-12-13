@@ -5,6 +5,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var config: Config!
     private var store: JSONSessionStore!
     private var preferences: UserDefaultsPreferencesStore!
+    private var stateWriter: LiveStateWriter!
     private var coordinator: PomodoroCoordinator!
     private var statusBar: StatusBarController!
     private var hotkey: HotkeyManager!
@@ -24,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config = Config.load()
         store = JSONSessionStore()
         preferences = UserDefaultsPreferencesStore()
+        stateWriter = LiveStateWriter()
         dialogs = SessionDialogController()
         deskDetector = DeskPositionDetector()
         soundPlayer = SoundPlayer()
@@ -45,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         calendarMonitor = CalendarMonitor()
 
         wireComponents()
+        stateWriter.write(coordinator.liveStateSnapshot)
         startTickTimer()
         activity.start()
         calendarMonitor.start()
@@ -75,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tickTimer = nil
         calendarMonitor?.stop()
         coordinator.handleAction(.appWillTerminate)
+        stateWriter?.writeIdle()
     }
 
     private func startTickTimer() {
@@ -91,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.statusBar.render(self.coordinator.menuBarState)
             self.hud.render(self.coordinator.hudState)
+            self.stateWriter.write(self.coordinator.liveStateSnapshot)
         }
 
         coordinator.onEffect = { [weak self] effect in

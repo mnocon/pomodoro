@@ -82,6 +82,49 @@ struct URLCommandTests {
         #expect(coordinator.state == .onBreak(endDate: clock.now.addingTimeInterval(15 * 60)))
     }
 
+    @Test("pomodorobar://end-break parses case-insensitively with optional trailing slashes, ends an active break, and is a safe no-op in other states")
+    func endBreakCommand() throws {
+        #expect(URLCommand(url: try #require(URL(string: "pomodorobar://end-break"))) == .endBreak)
+        #expect(URLCommand(url: try #require(URL(string: "POMODOROBAR://END-BREAK/"))) == .endBreak)
+        #expect(URLCommand(url: try #require(URL(string: "PomodoroBar://End-Break///"))) == .endBreak)
+        #expect(URLCommand(url: try #require(URL(string: "pomodorobar://end-break/now"))) == nil)
+
+        let clock = VirtualClock(start: makeDate(hour: 11, minute: 30))
+        let coordinator = makeCoordinator(clock: clock)
+
+        // Safe no-op while idle
+        #expect(coordinator.handleURL(try #require(URL(string: "pomodorobar://end-break"))) == true)
+        #expect(coordinator.state == .idle)
+
+        // Safe no-op while running a task
+        coordinator.handleAction(.requestStartPomodoro)
+        let taskEnd = clock.now.addingTimeInterval(25 * 60)
+        #expect(coordinator.state == .runningTask(endDate: taskEnd))
+        #expect(coordinator.handleURL(try #require(URL(string: "pomodorobar://end-break"))) == true)
+        #expect(coordinator.state == .runningTask(endDate: taskEnd))
+
+        // Safe no-op at taskCompletePrompt
+        clock.advance(by: 25 * 60)
+        coordinator.tick()
+        #expect(coordinator.state == .taskCompletePrompt)
+        #expect(coordinator.handleURL(try #require(URL(string: "pomodorobar://end-break"))) == true)
+        #expect(coordinator.state == .taskCompletePrompt)
+
+        // Transitions active onBreak -> idle
+        coordinator.handleAction(.startBreak)
+        #expect(coordinator.state == .onBreak(endDate: clock.now.addingTimeInterval(5 * 60)))
+        #expect(coordinator.handleURL(try #require(URL(string: "POMODOROBAR://end-break/"))) == true)
+        #expect(coordinator.state == .idle)
+
+        // Safe no-op at breakCompletePrompt
+        coordinator.handleAction(.startBreak)
+        clock.advance(by: 5 * 60)
+        coordinator.tick()
+        #expect(coordinator.state == .breakCompletePrompt)
+        #expect(coordinator.handleURL(try #require(URL(string: "pomodorobar://end-break"))) == true)
+        #expect(coordinator.state == .breakCompletePrompt)
+    }
+
     @Test("pomodorobar://pause pauses for N minutes (defaulting to 30 on omitted or invalid minutes) and pomodorobar://resume ends pause")
     func pauseAndResumeCommands() throws {
         #expect(URLCommand(url: try #require(URL(string: "pomodorobar://pause?minutes=45"))) == .pause(minutes: 45))
