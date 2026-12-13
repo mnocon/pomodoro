@@ -17,6 +17,7 @@ internal enum HUDCommand: Equatable {
     case clearHUDOnly
     case recheckDeskPosition
     case stayInCurrentPosture
+    case dismissDeskUndetected
     case wrapAndTakeBreak
     case confirmStandingForMeeting
     case startWrapUp
@@ -92,6 +93,15 @@ internal enum HUDActionRouter {
                 promptPrimary: .recheckDeskPosition,
                 promptSecondary: .stayInCurrentPosture,
                 promptDismiss: .clearHUDOnly,
+                survivesIdleTransition: false
+            )
+        case .deskPositionUndetected:
+            return HUDKindPolicy(
+                primaryHotkey: nil,
+                idleSecondaryHotkey: .noOp,
+                promptPrimary: .noOp,
+                promptSecondary: .noOp,
+                promptDismiss: .dismissDeskUndetected,
                 survivesIdleTransition: false
             )
         case .windDown:

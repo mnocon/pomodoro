@@ -310,6 +310,33 @@ internal struct HUDBuilder {
         )
     }
 
+    func makeDeskPositionUndetectedHUD(
+        nextExpectedPosition: DeskPosition
+    ) -> HUDState {
+        HUDState(
+            kind: .deskPositionUndetected,
+            stage: .stage1,
+            tone: .accent,
+            title: "Desk position undetected",
+            subtitle: "Suggested: \(nextExpectedPosition.label)",
+            showsEdgeGlow: false,
+            actions: [
+                HUDActionButton(
+                    title: DeskPosition.sitting.label,
+                    role: .secondary,
+                    action: .overrideCurrentSessionPosition(.sitting)
+                ),
+                HUDActionButton(
+                    title: DeskPosition.standing.label,
+                    role: .secondary,
+                    action: .overrideCurrentSessionPosition(.standing)
+                ),
+            ],
+            dismissAction: .promptDismiss,
+            nextExpectedPosition: nextExpectedPosition
+        )
+    }
+
     func makePreMeetingBreatherHUD(
         meeting: MeetingBlock,
         remainingSeconds: TimeInterval

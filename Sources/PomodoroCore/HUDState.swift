@@ -31,6 +31,7 @@ public enum HUDKind: Equatable {
     case breakDone
     case startNag
     case deskPositionCheck(expected: DeskPosition, detected: DeskPosition?)
+    case deskPositionUndetected
     case windDown
     case bedtime
     case preMeetingBreather

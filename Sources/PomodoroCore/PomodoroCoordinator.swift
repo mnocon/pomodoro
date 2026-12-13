@@ -72,6 +72,7 @@ public enum CoordinatorEffect: Equatable {
     case playSound(SoundCue)
     case saveLastCapturedSample(DeskPosition)
     case reloadHistory
+    case sendNtfyNotification(NtfyNotification)
 }
 
 public final class PomodoroCoordinator {
@@ -554,6 +555,8 @@ public final class PomodoroCoordinator {
             engine.setDeskPosition(position, for: session.id)
             if case .deskPositionCheck = hudState?.kind {
                 hudState = nil
+            } else if hudState?.kind == .deskPositionUndetected {
+                hudState = nil
             }
             onEffect?(.reloadHistory)
             onStateChanged?()
@@ -591,7 +594,21 @@ public final class PomodoroCoordinator {
                 return
             }
             guard result.isCalibrated, let detected = result.position else {
-                if case .recheck = result.purpose, case .deskPositionCheck = hudState?.kind {
+                let isRecheck: Bool = {
+                    if case .recheck = result.purpose { return true }
+                    return false
+                }()
+                if result.isCalibrated,
+                   !postureTracker.isSilenced(for: sessionID),
+                   !isInMeeting,
+                   hudState?.kind != .taskHeadsUp,
+                   hudState?.kind != .meetingHeadsUp,
+                   (engine.currentSession?.deskPosition == nil || isRecheck) {
+                    hudState = hudBuilder.makeDeskPositionUndetectedHUD(
+                        nextExpectedPosition: postureSuggestion().position
+                    )
+                    onStateChanged?()
+                } else if isRecheck, case .deskPositionCheck = hudState?.kind {
                     hudState = nil
                     onStateChanged?()
                 }
@@ -603,6 +620,8 @@ public final class PomodoroCoordinator {
             let suggestion = postureSuggestion()
             if detected == suggestion.position {
                 if case .deskPositionCheck = hudState?.kind {
+                    hudState = nil
+                } else if hudState?.kind == .deskPositionUndetected {
                     hudState = nil
                 }
             } else if !postureTracker.isSilenced(for: sessionID),
@@ -698,6 +717,12 @@ public final class PomodoroCoordinator {
             recheckDeskPosition()
         case .stayInCurrentPosture:
             stayInCurrentPosture()
+        case .dismissDeskUndetected:
+            if let session = engine.currentSession {
+                postureTracker.silenceForSession(session.id)
+            }
+            hudState = nil
+            onStateChanged?()
         case .wrapAndTakeBreak:
             wrapAndTakeBreak()
         case .confirmStandingForMeeting:
@@ -791,11 +816,15 @@ public final class PomodoroCoordinator {
                 engine.dismissPrompt()
                 return
             }
+            let nextPosition = postureSuggestion().position
             hudState = hudBuilder.makeBreakDoneHUD(
                 overtimeSeconds: engine.overtime() ?? 0,
-                nextExpectedPosition: postureSuggestion().position
+                nextExpectedPosition: nextPosition
             )
             emitSoundIfEnabled(.breakComplete)
+            if isAFKForBreakEndNtfy() {
+                onEffect?(.sendNtfyNotification(.breakEnded(nextExpectedPosition: nextPosition)))
+            }
         case .runningTask, .onBreak:
             hudState = nil
             startNagShownAt = nil
@@ -809,6 +838,9 @@ public final class PomodoroCoordinator {
             lastOvertimeActiveDate = nil
             sleptAcrossCompletion = false
             activeAccumulated = 0
+            if case .onBreak = newState {
+                lastIdleSeconds = 0
+            }
         case .idle:
             overtimeUnattended = false
             lastOvertimeActiveDate = nil
@@ -1229,6 +1261,8 @@ public final class PomodoroCoordinator {
         }
         if case .deskPositionCheck = hudState?.kind {
             hudState = nil
+        } else if hudState?.kind == .deskPositionUndetected {
+            hudState = nil
         }
         onEffect?(.reloadHistory)
         onStateChanged?()
@@ -1243,6 +1277,8 @@ public final class PomodoroCoordinator {
                 dayStartHour: config.dayStartHour
             )
             if case .deskPositionCheck = hudState?.kind {
+                hudState = nil
+            } else if hudState?.kind == .deskPositionUndetected {
                 hudState = nil
             }
         }
@@ -1393,6 +1429,11 @@ public final class PomodoroCoordinator {
     private func emitSoundIfEnabled(_ cue: SoundCue) {
         guard preferences.soundsEnabled else { return }
         onEffect?(.playSound(cue))
+    }
+
+    private func isAFKForBreakEndNtfy() -> Bool {
+        guard config.breakEndNtfyAfkThreshold > 0 else { return true }
+        return sleepStart != nil || lastIdleSeconds >= config.breakEndNtfyAfkThreshold
     }
 
     private func preMeetingBreatherContext(at now: Date) -> (meeting: MeetingBlock, remaining: TimeInterval)? {

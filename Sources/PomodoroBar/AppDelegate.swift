@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkey: HotkeyManager!
     private var hud: FloatingHUDController!
     private var soundPlayer: SoundPlayer!
+    private var ntfyClient: NtfyClient!
     private var activity: ActivityMonitor!
     private var calendarMonitor: CalendarMonitor!
     private var summary: SummaryWindowController!
@@ -29,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dialogs = SessionDialogController()
         deskDetector = DeskPositionDetector()
         soundPlayer = SoundPlayer()
+        ntfyClient = NtfyClient(timeout: config.ntfyTimeout)
 
         coordinator = PomodoroCoordinator(
             config: config,
@@ -201,6 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .reloadHistory:
             summary.reloadIfVisible()
+
+        case .sendNtfyNotification(let notification):
+            ntfyClient.send(notification)
         }
     }
 

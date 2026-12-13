@@ -60,7 +60,7 @@ public struct BedtimeSchedule {
         return .daytime
     }
 
-    /// Formats elapsed time past configured bedtime, e.g. `+15m past 22:45`.
+    /// Formats elapsed time past configured bedtime, e.g. `+15m past 22:30`.
     public func pastBedtimeLabel(secondsPastBedtime: TimeInterval) -> String {
         let minutes = Int(floor(max(0, secondsPastBedtime) / 60))
         return "+\(minutes)m past \(config.bedtimeTimeLabel)"

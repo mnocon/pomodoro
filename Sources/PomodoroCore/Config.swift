@@ -58,12 +58,16 @@ public struct Config: Equatable {
     public let awayThreshold: TimeInterval
     /// Hour of the day (0–23) when a new logical day begins (default: 6 AM).
     public let dayStartHour: Int
-    /// Local wall-clock time for the gentle evening wind-down pill (default: 22:30).
+    /// Local wall-clock time for the gentle evening wind-down pill (default: 22:15).
     public let windDownTime: ClockTime
-    /// Local wall-clock time for the escalating bedtime guard (default: 22:45).
+    /// Local wall-clock time for the escalating bedtime guard (default: 22:30).
     public let bedtimeTime: ClockTime
     /// Snooze interval offered by the Bedtime HUD past bedtime (default: 10 minutes).
     public let bedtimeSnoozeSeconds: TimeInterval
+    /// Minimum idle time (seconds) at break end to consider the user AFK and trigger an ntfy alert (default: 30s).
+    public let breakEndNtfyAfkThreshold: TimeInterval
+    /// Request timeout for sending ntfy notifications (default: 5s).
+    public let ntfyTimeout: TimeInterval
 
     public var windDownHour: Int { windDownTime.hour }
     public var windDownMinute: Int { windDownTime.minute }
@@ -93,10 +97,12 @@ public struct Config: Equatable {
         awayThreshold: TimeInterval = 5 * 60,
         dayStartHour: Int = 6,
         windDownHour: Int = 22,
-        windDownMinute: Int = 30,
+        windDownMinute: Int = 15,
         bedtimeHour: Int = 22,
-        bedtimeMinute: Int = 45,
-        bedtimeSnoozeSeconds: TimeInterval = 10 * 60
+        bedtimeMinute: Int = 30,
+        bedtimeSnoozeSeconds: TimeInterval = 10 * 60,
+        breakEndNtfyAfkThreshold: TimeInterval = 30,
+        ntfyTimeout: TimeInterval = 5
     ) {
         self.taskDuration = taskDuration
         self.breakDuration = breakDuration
@@ -122,6 +128,8 @@ public struct Config: Equatable {
         self.windDownTime = ClockTime(hour: windDownHour, minute: windDownMinute)
         self.bedtimeTime = ClockTime(hour: bedtimeHour, minute: bedtimeMinute)
         self.bedtimeSnoozeSeconds = bedtimeSnoozeSeconds
+        self.breakEndNtfyAfkThreshold = breakEndNtfyAfkThreshold
+        self.ntfyTimeout = ntfyTimeout
     }
 
     public static func load(from defaults: UserDefaults = .standard) -> Config {
@@ -156,10 +164,12 @@ public struct Config: Equatable {
             awayThreshold: seconds("awaySeconds", default: 5 * 60),
             dayStartHour: integer("dayStartHour", default: 6),
             windDownHour: integer("windDownHour", default: 22),
-            windDownMinute: integer("windDownMinute", default: 30),
+            windDownMinute: integer("windDownMinute", default: 15),
             bedtimeHour: integer("bedtimeHour", default: 22),
-            bedtimeMinute: integer("bedtimeMinute", default: 45),
-            bedtimeSnoozeSeconds: seconds("bedtimeSnoozeSeconds", default: 10 * 60)
+            bedtimeMinute: integer("bedtimeMinute", default: 30),
+            bedtimeSnoozeSeconds: seconds("bedtimeSnoozeSeconds", default: 10 * 60),
+            breakEndNtfyAfkThreshold: seconds("breakEndNtfyAfkSeconds", default: 30),
+            ntfyTimeout: seconds("ntfyTimeoutSeconds", default: 5)
         )
     }
 
